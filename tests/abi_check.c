@@ -23,6 +23,8 @@
  *     of a syscall this arch has no __NR_* for; and its AUDIT_ARCH_*,
  *     against <linux/audit.h>'s. The compile for the other arch checks the
  *     other arch's numbers.
+ *   - <lightc/syscall_table.h>'s LC_SYS_X32_BIT, against x86_64's
+ *     __X32_SYSCALL_BIT, and that no LC_SYS_X86_64_* has that bit set.
  *   - Every macro of the public headers (include/, but for the generated
  *     syscall_nr.h files and syscall_table.h, whose SYS_* and LC_SYS_*
  *     names the syscall lists check) and of
@@ -1834,6 +1836,34 @@ SYSCALLS_AARCH64_ONLY(CHECK_TABLE_SYS)
 _Static_assert(AUDIT_ARCH_AARCH64 == 0xc00000b7U, "AUDIT_ARCH_AARCH64 differs from the kernel's");
 #endif
 SYSCALLS(CHECK_TABLE_SYS)
+
+/*
+ * LC_SYS_X32_BIT, the bit that an x32 call's number has on x86_64, which a
+ * filter that refuses calls by number refuses after its arch check. The
+ * compile for x86_64 compares it with __X32_SYSCALL_BIT, of that arch's
+ * <asm/unistd.h>. aarch64's UAPI has no x32 ABI and no __X32_SYSCALL_BIT,
+ * so the compile for aarch64 cannot compare it: an #error checks that
+ * there is none to compare it with, and it must be bit 30 there, the value
+ * the x86_64 compile checks. ci/abilint.sh reads no macro of
+ * <lightc/syscall_table.h>, whose LC_SYS_* this section checks, and wants
+ * each name of the lists above defined in a header it reads, so this macro
+ * is in none of them.
+ *
+ * No x86_64 number of the table has the bit, which the compile for either
+ * arch checks: a filter that allows only the calls of its rows, each an
+ * LC_SYS_X86_64_<name>, allows no x32 call, as the header says.
+ */
+#if defined(__x86_64__)
+_Static_assert(LC_SYS_X32_BIT == __X32_SYSCALL_BIT, "LC_SYS_X32_BIT differs from __X32_SYSCALL_BIT");
+#elif defined(__aarch64__)
+#if defined(__X32_SYSCALL_BIT)
+#error "aarch64's UAPI defines __X32_SYSCALL_BIT: compare LC_SYS_X32_BIT with it"
+#endif
+_Static_assert(LC_SYS_X32_BIT == 0x40000000, "LC_SYS_X32_BIT is not bit 30, x86_64's __X32_SYSCALL_BIT");
+#endif
+#define CHECK_TABLE_NOT_X32(name) \
+    _Static_assert((LC_SYS_X86_64_##name & LC_SYS_X32_BIT) == 0, "LC_SYS_X86_64_" #name " has LC_SYS_X32_BIT set");
+TABLE_X86_64(CHECK_TABLE_NOT_X32)
 
 /* --- Errno values --- */
 

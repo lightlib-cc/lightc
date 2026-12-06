@@ -8,6 +8,7 @@
 #include <lightc/parse.h>
 #include <lightc/signal.h>
 #include <lightc/syscall.h>
+#include <lightc/syscall_table.h>
 #include <lightc/time.h>
 
 /* ===== lc_kernel_mount =====
@@ -2041,6 +2042,77 @@ static void test_queued_signal_arrives_with_its_value(void) {
     TEST_ASSERT_EQ(status, 0);
 }
 
+/* ===== x32 numbers under a filter that refuses calls by number =====
+ *
+ * On x86_64, a call whose number has LC_SYS_X32_BIT set is a call of the
+ * x32 ABI, and seccomp gives it the arch AUDIT_ARCH_X86_64, as any x86_64
+ * call, so <lightc/syscall_table.h> says that a filter that refuses calls
+ * by number must refuse every number with that bit set too, after its
+ * arch check. This test installs such a filter, made as the header's
+ * example says and from its names: the arch check; the x32 check, which
+ * answers X32_REFUSAL; and one row, which answers getuid with
+ * DENY_REFUSAL. Every other call is allowed. No kernel answers getuid or
+ * getpid with either errno, and neither is ENOSYS.
+ *
+ * Under it, the numbers of getuid and of getpid with the bit set get
+ * X32_REFUSAL, getuid gets DENY_REFUSAL, and getpid the pid. A kernel built
+ * without x32 answers a number with the bit set with ENOSYS, and one built
+ * with it runs x32's getuid or getpid: X32_REFUSAL on either shows that
+ * the filter refused the call before the kernel read its number. The
+ * filter is the test's child's, and ends with it.
+ *
+ * ci/abilint.sh checks the arity of each lc_syscallN call, and so takes
+ * only a SYS_ name as its first argument: call_without_arguments, which
+ * does what lc_syscall0 does, makes the calls whose number has the bit
+ * set. aarch64 has no x32: there the test is not built, so test_syscall
+ * prints no SKIP: line more under qemu-user.
+ */
+#if defined(__x86_64__)
+#define SECCOMP_RET_KILL_PROCESS 0x80000000u
+#define BPF_JSET_K               0x45    /* BPF_JMP | BPF_JSET | BPF_K */
+#define X32_REFUSAL              LC_ERR_DOM
+#define DENY_REFUSAL             LC_ERR_RANGE
+
+/* Makes system call nr, which takes no argument, as lc_syscall0 does. */
+static lc_sysret call_without_arguments(int64_t nr) {
+    lc_sysret ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(nr) : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void test_deny_list_refuses_x32_numbers(void) {
+    static const test_sock_filter filter[] = {
+        { BPF_LD_W_ABS, 0, 0, 4 },                          /* seccomp_data.arch */
+        { BPF_JEQ_K,    1, 0, AUDIT_ARCH_X86_64 },
+        { BPF_RET_K,    0, 0, SECCOMP_RET_KILL_PROCESS },
+        { BPF_LD_W_ABS, 0, 0, 0 },                          /* seccomp_data.nr */
+        { BPF_JSET_K,   0, 1, LC_SYS_X32_BIT },
+        { BPF_RET_K,    0, 0, SECCOMP_RET_ERRNO | X32_REFUSAL },
+        { BPF_JEQ_K,    0, 1, LC_SYS_X86_64_getuid },
+        { BPF_RET_K,    0, 0, SECCOMP_RET_ERRNO | DENY_REFUSAL },
+        { BPF_RET_K,    0, 0, SECCOMP_RET_ALLOW },
+    };
+    test_sock_fprog prog = { sizeof filter / sizeof filter[0], filter };
+
+    lc_sysret pid = lc_kernel_get_process_id();
+    TEST_REQUIRE_EQ(call_without_arguments(SYS_getpid), pid);   /* as lc_syscall0 makes it */
+
+    if (lc_kernel_prctl(PR_GET_SECCOMP, 0, 0, 0, 0) == -LC_ERR_INVAL)
+        TEST_SKIP("PR_GET_SECCOMP gives -EINVAL: no seccomp here");
+    TEST_REQUIRE_EQ(lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+    TEST_REQUIRE_EQ(lc_kernel_seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog), 0);
+
+    lc_sysret x32 = call_without_arguments(SYS_getuid | LC_SYS_X32_BIT);
+    _test_print_text("  getuid's number with LC_SYS_X32_BIT set, under the filter = ");
+    lc_print_signed(TEST_FD, x32);
+    lc_print_newline(TEST_FD);
+    TEST_ASSERT_EQ(x32, -(lc_sysret)X32_REFUSAL);
+    TEST_ASSERT_EQ(call_without_arguments(SYS_getpid | LC_SYS_X32_BIT), -(lc_sysret)X32_REFUSAL);
+    TEST_ASSERT_EQ(lc_syscall0(SYS_getuid), -(lc_sysret)DENY_REFUSAL);
+    TEST_ASSERT_EQ(lc_syscall0(SYS_getpid), pid);
+}
+#endif
+
 int main(int argc, char **argv, char **envp) {
     (void)envp;
     /* The copy test_execveat_memfd_copy runs: it runs no test. */
@@ -2078,6 +2150,9 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_prctl_seccomp);
     TEST_RUN(test_capabilities_in_a_sandbox);
     TEST_RUN(test_queued_signal_arrives_with_its_value);
+#if defined(__x86_64__)
+    TEST_RUN(test_deny_list_refuses_x32_numbers);
+#endif
 
     return test_main();
 }

@@ -336,6 +336,17 @@ static const struct { int32_t nr; uint16_t err; } deny[] = { DENY(ROW) };
 DENY(ON_TARGET)
 ```
 
+On x86_64, a kernel built with x32 support also runs the calls of the x32 ABI, whose numbers have `LC_SYS_X32_BIT` (bit 30) set, and seccomp gives such a call the arch `AUDIT_ARCH_X86_64`, as any x86_64 call. So a filter that refuses the calls of its rows and allows the rest, as one made from `deny[]` does, also refuses every number with that bit set, after the arch check and before the rows, or a call it refuses can get through as a call of x32. After the load of `seccomp_data.nr`, with `<linux/filter.h>`'s macros:
+
+```c
+#if !defined(TARGET_AARCH64)
+BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, LC_SYS_X32_BIT, 0, 1),
+BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LC_ERR_NOSYS),
+#endif
+```
+
+That answers such a call as a kernel built without x32 does. A filter that allows the calls of its rows and refuses the rest needs no such check: no `LC_SYS_X86_64_<name>` has the bit set, which `tests/abi_check.c` checks.
+
 The calls that each function of lightc makes, which a filter must allow for it, are in `api/syscalls.tsv`.
 
 :::member{#lc_runtime_page_size}
