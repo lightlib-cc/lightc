@@ -14,11 +14,12 @@
  * below it is raised to it.
  *
  * Each test makes a thread of LC_THREAD_MIN_STACK_SIZE and measures the
- * stack it got, from the top of its mapping, less the start block of at
- * most 64 bytes there, down to its guard page: a one-byte write to a pipe
- * from each page in turn, going down, fails with EFAULT at the guard. The
- * stack must hold two frames of AT_MINSIGSTKSZ bytes. The first test takes
- * this host's AT_MINSIGSTKSZ. The other two stand in for hosts whose
+ * stack it got: the run of readable pages that holds its function's
+ * frame, up to the guard page under the blocks at the top of the mapping
+ * and down to the guard below the stack, as a one-byte write to a pipe
+ * from each page in turn fails with EFAULT at a guard. The stack must
+ * hold two frames of AT_MINSIGSTKSZ bytes. The first test takes this
+ * host's AT_MINSIGSTKSZ. The other two stand in for hosts whose
  * frames are larger, as CI's x86_64 runners, which have AMX, by giving
  * lc_runtime_init a copy of the startup data whose AT_MINSIGSTKSZ is
  * theirs: 11952, AMX's, and 80 KiB, the order of a 2048-bit SME state's.
@@ -27,13 +28,16 @@
  *
  * At 8957cfd the first test passes on a host without AMX, as this one,
  * whose frames are small, and fails on one with it; the other two fail on
- * every host, as the stack stays 16 KiB, with what the start block's page
- * adds: 20448 bytes.
+ * every host, as the stack stays 16 KiB: with the start block's page
+ * above it, which no guard page parted from it then, a run of 20480
+ * bytes.
  */
 
 #include "test.h"
 #include <lightc/memory.h>
 #include <lightc/thread.h>
+#include <lightc/time.h>
+#include <stdatomic.h>
 
 /* MINSIGSTKSZ of <asm/signal.h>: what a signal frame needs where the kernel
  * gives no AT_MINSIGSTKSZ, as x86_64's before 5.14 do. */
@@ -43,36 +47,40 @@
 #define UAPI_MINSIGSTKSZ 5120
 #endif
 
-/* The most the start block at the top of a thread's mapping takes. */
-#define START_BLOCK_AT_MOST 64
+/* A local of the thread's function, which lies in its stack. */
+static volatile uintptr_t thread_frame;
 
 static int32_t returns_at_once(void *arg) {
     (void)arg;
+    volatile char frame_mark = 0;
+    thread_frame = (uintptr_t)&frame_mark;
     return 0;
 }
 
-/* The bytes of stack of a thread whose mapping is still there: from the
- * top of the mapping, less the start block, down to the first page below
- * it that cannot be read, its stack's guard. */
+/* Whether the page at `at` can be read: a one-byte write from it to the
+ * pipe fds fails with EFAULT where it cannot. */
+static bool readable(const int32_t fds[2], uintptr_t at) {
+    if (lc_kernel_write_bytes(fds[1], (const void *)at, 1) != 1) return false;
+    char byte;
+    (void)lc_kernel_read_bytes(fds[0], &byte, 1);
+    return true;
+}
+
+/* The bytes of stack of a thread that has run, and whose mapping is still
+ * there: the run of readable pages of its mapping that holds its
+ * function's frame. */
 static size_t stack_of(const lc_thread *thread) {
     uintptr_t base = (uintptr_t)thread->stack_base;
-    uintptr_t top = base + thread->stack_size;
+    uintptr_t end = base + thread->stack_size;
     size_t page = lc_runtime_page_size();
     int32_t fds[2];
     if (lc_kernel_create_pipe(fds, O_CLOEXEC) != 0) return 0;
-    uintptr_t at = top - page;
-    while (lc_kernel_write_bytes(fds[1], (const void *)at, 1) == 1) {
-        char byte;
-        (void)lc_kernel_read_bytes(fds[0], &byte, 1);
-        if (at - base < page) {   /* no guard: the whole mapping */
-            at = base - page;
-            break;
-        }
-        at -= page;
-    }
+    uintptr_t low = thread_frame & ~(uintptr_t)(page - 1), high = low + page;
+    while (low > base && readable(fds, low - page)) low -= page;
+    while (high < end && readable(fds, high)) high += page;
     (void)lc_kernel_close_file(fds[0]);
     (void)lc_kernel_close_file(fds[1]);
-    return (size_t)(top - (at + page)) - START_BLOCK_AT_MOST;
+    return (size_t)(high - low);
 }
 
 /* Check that a thread of LC_THREAD_MIN_STACK_SIZE gets a stack that holds
@@ -84,6 +92,7 @@ static void check_least_thread_stack(void) {
     lc_thread thread;
     TEST_REQUIRE_OK(lc_thread_create_with_stack(&thread, returns_at_once, NULL,
                                                 LC_THREAD_MIN_STACK_SIZE));
+    while (atomic_load(&thread.alive) != 0) lc_time_sleep_milliseconds(1);
     size_t stack = stack_of(&thread);
     lc_thread_join(&thread);
 

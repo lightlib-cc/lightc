@@ -71,17 +71,21 @@ enum {
 };
 
 /*
- * The top of the mapping, from its end down: the start block, the
+ * The top blocks of the mapping, from its end down: the start block, the
  * thread's control block, aligned as it must be, and the room for its heap
- * local (LC_TCB_HEAP_SPACE), 64-byte aligned, whose bottom is the stack's
- * top. THREAD_TOP_SIZE bounds the three with their padding, so that the
- * stack below them is at least what the create was asked for; it is under
- * a page, which the thread touches anyway.
+ * local (LC_TCB_HEAP_SPACE), 64-byte aligned. THREAD_TOP_SIZE bounds the
+ * three with their padding. They take the mapping's last page, above the
+ * guard page over the stack: lc_thread_create_with_stack gives the whole
+ * layout, and why each guard is there.
  */
 #define THREAD_START_SIZE ((sizeof(thread_start) + 15) & ~(size_t)15)
 #define THREAD_TOP_SIZE   (THREAD_START_SIZE + sizeof(lc_tcb) + _Alignof(lc_tcb) + LC_TCB_HEAP_SPACE + 64)
 
-static_assert(THREAD_TOP_SIZE <= 4096, "the top of a thread's mapping fits a page");
+static_assert(THREAD_TOP_SIZE <= 4096, "the top blocks of a thread's mapping fit a page");
+
+/* The least guard below each of a thread's two stacks, which the create
+ * rounds up to a page where a page is larger: see the layout there. */
+#define THREAD_GUARD_BELOW ((size_t)64 * 1024)
 
 /* The start block of the mapping at [base, base + size). */
 static thread_start *thread_start_of(void *base, size_t size) {
@@ -175,81 +179,125 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
     atomic_store_explicit(&thread->alive, 0, memory_order_relaxed);
 
     /* A stack smaller than LC_THREAD_MIN_STACK_SIZE has no room for the
-     * thread's first calls, and the guard page above all would leave none:
-     * the thread would fault, and take the process with it. One that a
-     * signal frame of this machine's would take more than half of is
-     * raised, so that a signal that comes while the thread is deep in its
-     * stack still finds room for its frame. */
+     * thread's first calls: the thread would fault in the guard below it,
+     * and take the process with it. One that a signal frame of this
+     * machine's would take more than half of is raised, so that a signal
+     * that comes while the thread is deep in its stack still finds room
+     * for its frame. */
     if (stack_size < LC_THREAD_MIN_STACK_SIZE) return lc_err(LC_ERR_INVAL);
     size_t least = lc_thread_min_stack_size();
     if (stack_size < least) stack_size = least;
 
     /*
-     * The mapping, from its lowest address: a guard page, the alternate
-     * signal stack, a guard page, the stack, the room for the thread's heap
-     * local, its control block, and the start block. Each
-     * guard is one real page: mprotect rounds a sub-page length up to a
-     * full page, so using the kernel's actual page size keeps a guard from
-     * eating into a stack on 16K/64K-page aarch64 kernels. The stack's
-     * overflow faults in the guard between the two stacks, and the
-     * handler of that fault, on the alternate stack, faults in the bottom
-     * one if it runs past its stack. The top blocks come on top of the
-     * stack, and the alternate stack and its guard below it, not out of
-     * it, so the stack is at least stack_size. The total is a whole number
-     * of pages, so the mapping's end is aligned to a page, and the stack's
-     * top, the bottom of the room for the heap local, to 64 bytes, with no
-     * guard page between them. A size near SIZE_MAX, whose total would
-     * wrap to a small one, fails.
+     * The mapping, from its lowest address, in whole pages of the running
+     * kernel (lc_runtime_page_size):
+     *
+     *   guard            THREAD_GUARD_BELOW, 64 KiB, or a page if larger
+     *   alternate stack  lc_signal_stack_size()
+     *   guard            THREAD_GUARD_BELOW, as the first
+     *   stack            stack_size, rounded up to a page
+     *   guard            one page
+     *   top blocks       one page: the heap local, the control block and
+     *                    the start block, from the end down
+     *
+     * The guard above the stack. A write that runs up past the stack's
+     * top, as an overrun of an array in the thread function's frame or in
+     * a frame just below it does, faults at the first byte past the top,
+     * instead of reaching the thread's heap local, its control block, with
+     * its TLS slots and on x86_64 the stack protector's canary at
+     * %fs:0x28, and the start block, whose function and result the join
+     * trusts. Such a write moves up a byte or a word at a time, so one
+     * page stops it; the top blocks start on the next page.
+     *
+     * The guards below the stacks. The stack grows down a frame at a time,
+     * and its overflow faults in the guard below it; the handler of that
+     * fault, the crash handler of lc_on_crash, runs on the alternate
+     * stack, and its own overflow faults in the guard below that. A frame
+     * larger than a guard can move the stack pointer past it, and its
+     * first store then lands below the guard without touching it. GCC's
+     * -fstack-clash-protection probes a large frame every 4 KiB on x86_64,
+     * but every 64 KiB on aarch64, where it counts on a guard of 64 KiB;
+     * code built without it, clang's default and GCC's where a
+     * distribution does not turn it on, probes none. So each guard below a
+     * stack is 64 KiB, not a page: no frame of code built with that flag
+     * passes one, on either arch, nor any frame under 64 KiB of code built
+     * without it. A larger frame of such code that passes the stack's
+     * guard lands in this thread's own alternate stack. That is why the
+     * alternate stack lies below the stack and not above it: there, the
+     * stack's guard would be the lowest part of the mapping, and below it
+     * would lie whatever the kernel mapped there, as another thread's top
+     * blocks.
+     *
+     * Each guard is whole pages of the running kernel's, as mprotect
+     * rounds a shorter length up to a page, so that no guard eats into
+     * what lies above it on a 16K or 64K-page aarch64 kernel. The guards
+     * cost address space only: the mapping is made with no access, and
+     * only the two stacks and the top blocks are then opened, so that the
+     * kernel never counts a guard in the process's commit, as it may one
+     * made PROT_NONE in a mapping made writable.
+     *
+     * The stack is at least stack_size, as nothing else comes out of it.
+     * Its top, which the clone gets, is the start of the guard above it,
+     * aligned to a page, and so to the 16 bytes the clone needs. A size
+     * near SIZE_MAX, whose total would wrap to a small one, fails.
      */
-    size_t guard_size = lc_runtime_page_size();
+    size_t page = lc_runtime_page_size();
+    size_t guard_below = (THREAD_GUARD_BELOW + page - 1) & ~(page - 1);
     size_t signal_size = lc_signal_stack_size();      /* whole pages */
-    size_t total_size;
-    if (__builtin_add_overflow(stack_size, guard_size, &total_size) ||
-        __builtin_add_overflow(total_size, signal_size, &total_size) ||
-        __builtin_add_overflow(total_size, guard_size, &total_size) ||
-        __builtin_add_overflow(total_size, THREAD_TOP_SIZE, &total_size) ||
-        __builtin_add_overflow(total_size, guard_size - 1, &total_size))
+    size_t top_size = (THREAD_TOP_SIZE + page - 1) & ~(page - 1);
+    size_t stack_room, total_size;
+    if (__builtin_add_overflow(stack_size, page - 1, &stack_room))
         return lc_err(LC_ERR_INVAL);
-    total_size &= ~(guard_size - 1);
+    stack_room &= ~(page - 1);
+    if (__builtin_add_overflow(stack_room, guard_below, &total_size) ||
+        __builtin_add_overflow(total_size, signal_size, &total_size) ||
+        __builtin_add_overflow(total_size, guard_below, &total_size) ||
+        __builtin_add_overflow(total_size, page, &total_size) ||
+        __builtin_add_overflow(total_size, top_size, &total_size))
+        return lc_err(LC_ERR_INVAL);
 
-    uint8_t *stack = lc_kernel_map_memory(NULL, total_size,
-                                          PROT_READ | PROT_WRITE,
-                                          MAP_PRIVATE | MAP_ANONYMOUS,
-                                          -1, 0);
-    if (stack == MAP_FAILED) return lc_err(LC_ERR_NOMEM);
+    uint8_t *base = lc_kernel_map_memory(NULL, total_size, PROT_NONE,
+                                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return lc_err(LC_ERR_NOMEM);
+    uint8_t *signal_low = base + guard_below;
+    uint8_t *stack_low  = signal_low + signal_size + guard_below;
+    uint8_t *stack_top  = stack_low + stack_room;
+    uint8_t *top_low    = stack_top + page;            /* base + total_size - top_size */
 
-    /* The two guard pages. If we cannot establish them, fail rather than
-     * hand out an unguarded stack. */
-    if (lc_kernel_protect_memory(stack, guard_size, PROT_NONE) < 0 ||
-        lc_kernel_protect_memory(stack + guard_size + signal_size, guard_size, PROT_NONE) < 0) {
-        lc_kernel_unmap_memory(stack, total_size);
+    /* Open what is not a guard: the two stacks and the top blocks. When
+     * the kernel refuses one, as when it lacks the memory, the create
+     * fails and unmaps it all, guards and what it opened. */
+    if (lc_kernel_protect_memory(signal_low, signal_size, PROT_READ | PROT_WRITE) < 0 ||
+        lc_kernel_protect_memory(stack_low, stack_room, PROT_READ | PROT_WRITE) < 0 ||
+        lc_kernel_protect_memory(top_low, top_size, PROT_READ | PROT_WRITE) < 0) {
+        lc_kernel_unmap_memory(base, total_size);
         return lc_err(LC_ERR_NOMEM);
     }
 
-    thread->stack_base = stack;
+    thread->stack_base = base;
     thread->stack_size = total_size;
 
     /* The start block, the control block and the room for the heap local,
-     * at the top. The fresh mapping has all zeros but what is written
-     * here; the clone makes these stores visible to the child. The block
-     * is a new thread's (lc_tcb_init), with its alternate stack and the
-     * room for its local, and its thread pointer goes to the clone's
-     * CLONE_SETTLS, so the thread runs on it from its first instruction.
-     * On x86_64 lc_tcb_init copies the creator's canary of the stack
-     * protector into it, so that the thread's code built with it,
-     * thread_entry first, checks its frames with the canary every thread
-     * of the process has.
-     * Stack grows downward — pass the top, below the room. */
-    thread_start *start = thread_start_of(stack, total_size);
+     * in the top blocks' page, from its end down, all of them above the
+     * guard page over the stack. The fresh mapping has all zeros but what
+     * is written here; the clone makes these stores visible to the child.
+     * The block is a new thread's (lc_tcb_init), with its alternate stack
+     * and the room for its local, and its thread pointer goes to the
+     * clone's CLONE_SETTLS, so the thread runs on it from its first
+     * instruction. On x86_64 lc_tcb_init copies the creator's canary of
+     * the stack protector into it, so that the thread's code built with
+     * it, thread_entry first, checks its frames with the canary every
+     * thread of the process has. The stack grows down from stack_top,
+     * which the clone gets. */
+    thread_start *start = thread_start_of(base, total_size);
     start->func = func;
     start->arg = arg;
     start->generation = atomic_load_explicit(&thread_generation, memory_order_relaxed);
-    lc_tcb *tcb = thread_tcb_of(stack, total_size);
+    lc_tcb *tcb = thread_tcb_of(base, total_size);
     lc_tcb_init(tcb);
-    tcb->signal_stack = stack + guard_size;
+    tcb->signal_stack = signal_low;
     tcb->signal_stack_size = signal_size;
-    uint8_t *stack_top = (uint8_t *)(((uintptr_t)tcb - LC_TCB_HEAP_SPACE) & ~(uintptr_t)63);
-    tcb->heap_space = stack_top;
+    tcb->heap_space = (void *)(((uintptr_t)tcb - LC_TCB_HEAP_SPACE) & ~(uintptr_t)63);
 
     /* Counted before the clone, so that the thread, which may run and end
      * before the clone returns here, never takes off a count not yet
@@ -268,7 +316,7 @@ lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, vo
         atomic_fetch_sub_explicit(&thread_live, 1, memory_order_relaxed);
         thread->stack_base = NULL;  /* so a join cannot unmap it a second time */
         thread->stack_size = 0;
-        lc_kernel_unmap_memory(stack, total_size);
+        lc_kernel_unmap_memory(base, total_size);
         return lc_err((int32_t)(-tid));
     }
 

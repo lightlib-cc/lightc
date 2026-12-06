@@ -1044,13 +1044,22 @@ static void test_live_count_in_a_fork_child(void) {
 
 /* ===== The least stack, and the alternate signal stack beside it =====
  *
- * Each thread's mapping holds, from its lowest address, a guard page, the
- * thread's alternate signal stack, a guard page, the stack and the start
+ * Each thread's mapping holds, from its lowest address, a guard of 64 KiB,
+ * or of a page where a page is larger, the thread's alternate signal
+ * stack, a guard as large, the stack, a guard page and the top blocks'
+ * page, with the thread's heap local, its control block and the start
  * block. A page is told readable or not by a one-byte write from it to a
  * pipe, which fails with EFAULT at a guard instead of faulting.
  */
 
 #include "../src/signal_internal.h"   /* lc_signal_stack_size */
+
+/* The guard below each of a thread's two stacks: src/thread.c's
+ * THREAD_GUARD_BELOW, 64 KiB, rounded up to a page. */
+static size_t thread_guard_below(void) {
+    size_t page = lc_runtime_page_size();
+    return ((size_t)64 * 1024 + page - 1) & ~(page - 1);
+}
 
 /* The least stack is the larger of LC_THREAD_MIN_STACK_SIZE and twice
  * this machine's AT_MINSIGSTKSZ, or LC_THREAD_MIN_STACK_SIZE without it. */
@@ -1080,10 +1089,10 @@ static bool page_readable(const int32_t fds[2], uintptr_t at) {
 
 /* A thread of each create, at the least size, one that is no whole number
  * of pages, and the default, has its own alternate stack of
- * lc_signal_stack_size() bytes one page above the mapping's base, between
- * two guard pages, and above them a stack of at least the size asked, or
- * the least stack: neither the alternate stack nor its guard comes out of
- * the stack. */
+ * lc_signal_stack_size() bytes one guard above the mapping's base, between
+ * two guards, and above them a stack of at least the size asked, or the
+ * least stack: neither the alternate stack nor its guard comes out of the
+ * stack. */
 static void test_thread_mapping_holds_its_signal_stack_and_guards(void) {
     int32_t fds[2];
     TEST_REQUIRE_EQ(lc_kernel_create_pipe(fds, O_CLOEXEC), 0);
@@ -1105,22 +1114,260 @@ static void test_thread_mapping_holds_its_signal_stack_and_guards(void) {
         TEST_ASSERT_EQ(own_signal_stack.size, lc_signal_stack_size());
         uintptr_t signal_low = (uintptr_t)own_signal_stack.base;
         uintptr_t signal_high = signal_low + own_signal_stack.size;
-        TEST_ASSERT_EQ(signal_low, base + page);
+        size_t guard = thread_guard_below();
+        TEST_ASSERT_EQ(signal_low, base + guard);
         TEST_ASSERT(!page_readable(fds, base));
+        TEST_ASSERT(!page_readable(fds, signal_low - page));
         TEST_ASSERT(page_readable(fds, signal_low));
         TEST_ASSERT(page_readable(fds, signal_high - page));
         TEST_ASSERT(!page_readable(fds, signal_high));
-        TEST_ASSERT(page_readable(fds, signal_high + page));
+        TEST_ASSERT(!page_readable(fds, signal_high + guard - page));
+        TEST_ASSERT(page_readable(fds, signal_high + guard));
 
         size_t asked = sizes[i] == 0 ? LC_DEFAULT_STACK_SIZE : sizes[i];
         size_t least = asked > lc_thread_min_stack_size() ? asked : lc_thread_min_stack_size();
-        /* The stack, less the start block of at most 64 bytes at the top. */
-        TEST_ASSERT(top - (signal_high + page) - 64 >= least);
+        /* The stack, from its guard up to the guard page under the top
+         * blocks' page, the mapping's last. */
+        TEST_ASSERT(top - 2 * page - (signal_high + guard) >= least);
         lc_thread_join(&t);
     }
     (void)lc_kernel_close_file(fds[0]);
     (void)lc_kernel_close_file(fds[1]);
 }
+
+/* ===== The guard page over the stack, and the top blocks above it =====
+ *
+ * The stack's top is the start of a guard page, and the top blocks, the
+ * thread's heap local, its control block and the start block, take the
+ * page above it, the mapping's last: a write that runs up past the top
+ * faults at the first byte past it, before it reaches them.
+ *
+ * Each test finds the stack's top from the thread's own frame: the first
+ * page boundary above a local of the thread's function. The top is aligned
+ * to a page, and the frames above the function's, thread.S's two words and
+ * thread_entry's, take far less than a page. Each also checks that the top
+ * is where the layout puts it, two pages below the mapping's end, which
+ * the handle gives.
+ */
+
+#include <lightc/signal.h>
+#include "../src/tcb.h"   /* lc_tcb_self, LC_TCB_HEAP_SPACE */
+
+/* The first page boundary above `local`, an address in a thread's
+ * function's frame: the top of the thread's stack. */
+static uintptr_t stack_top_above(uintptr_t local) {
+    return (local | (uintptr_t)(lc_runtime_page_size() - 1)) + 1;
+}
+
+/* What a thread found of its blocks, its stack and its alternate stack. */
+typedef struct {
+    lc_tls_key      key;
+    uintptr_t       frame;            /* a local of the thread's function */
+    uintptr_t       tcb, heap, heap_space;
+    lc_signal_stack signal_stack;     /* as sigaltstack gives it in the thread */
+    lc_sysret       signal_stack_read;
+    uintptr_t       tcb_signal_stack;
+    size_t          tcb_signal_stack_size;
+    bool            allocated, tls_kept, block_kept;
+} top_probe;
+
+#define TOP_PROBE_RESULT 77
+#define TOP_PROBE_BYTES  100
+
+/* Uses the thread's control block, a TLS slot of it; its heap local, which
+ * an allocation starts in its room; and its alternate stack, whose every
+ * byte it writes while it is not on it: then checks that the slot and the
+ * block it allocated still hold what it wrote, as they would not if the
+ * alternate stack lay over the top blocks. */
+static int32_t probe_top_blocks(void *arg) {
+    top_probe *p = arg;
+    volatile uint8_t frame_mark = 0;
+    p->frame = (uintptr_t)&frame_mark;
+    lc_tcb *tcb = lc_tcb_self();
+    p->tcb = (uintptr_t)tcb;
+
+    lc_tls_set(p->key, p);
+    lc_result_ptr block = lc_heap_allocate(TOP_PROBE_BYTES);
+    p->allocated = lc_ptr_is_ok(block);
+    if (p->allocated) lc_bytes_fill(block.value, 0x5a, TOP_PROBE_BYTES);
+    p->heap = (uintptr_t)tcb->heap;
+    p->heap_space = (uintptr_t)tcb->heap_space;
+
+    p->signal_stack_read = lc_kernel_set_signal_stack(NULL, &p->signal_stack);
+    p->tcb_signal_stack = (uintptr_t)tcb->signal_stack;
+    p->tcb_signal_stack_size = tcb->signal_stack_size;
+    if (tcb->signal_stack != NULL) lc_bytes_fill(tcb->signal_stack, 0xa5, tcb->signal_stack_size);
+
+    p->tls_kept = lc_tls_get(p->key) == p && tcb->tls_slots[p->key] == p;
+    p->block_kept = p->allocated;
+    for (size_t i = 0; p->allocated && i < TOP_PROBE_BYTES; i++)
+        if (((const uint8_t *)block.value)[i] != 0x5a) p->block_kept = false;
+    if (p->allocated) lc_heap_free(block.value);
+    return TOP_PROBE_RESULT;
+}
+
+/* A thread of each create, at the least size, one that is no whole number
+ * of pages, and the default, runs with its control block, heap local and
+ * alternate stack, and joins with its result. Its stack's top is the start
+ * of a guard page, aligned to a page and so to 64 bytes, two pages below
+ * the mapping's end, and its heap local, control block and start block
+ * all lie in the last page, above that guard. */
+static void test_thread_top_blocks_lie_above_the_guard_over_its_stack(void) {
+    int32_t fds[2];
+    TEST_REQUIRE_EQ(lc_kernel_create_pipe(fds, O_CLOEXEC), 0);
+    size_t page = lc_runtime_page_size();
+    lc_tls_key key;
+    TEST_REQUIRE(lc_tls_key_create(&key));
+    const size_t sizes[] = { 0, LC_THREAD_MIN_STACK_SIZE, 20001 };
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        top_probe p = { .key = key, .signal_stack_read = -1 };
+        lc_thread t;
+        if (sizes[i] == 0)
+            TEST_REQUIRE_OK(lc_thread_create(&t, probe_top_blocks, &p));
+        else
+            TEST_REQUIRE_OK(lc_thread_create_with_stack(&t, probe_top_blocks, &p, sizes[i]));
+        uintptr_t base = (uintptr_t)t.stack_base, end = base + t.stack_size;
+        while (atomic_load(&t.alive) != 0) lc_time_sleep_milliseconds(1);
+
+        /* The stack's top: a page boundary, and so 64-byte aligned, with
+         * the stack's top page below it, the guard page at it, and the top
+         * blocks' page, the mapping's last, above that. */
+        uintptr_t top = stack_top_above(p.frame);
+        TEST_ASSERT_EQ(top, end - 2 * page);
+        TEST_ASSERT_EQ(top % 64, (uintptr_t)0);
+        TEST_ASSERT(page_readable(fds, top - page));
+        TEST_ASSERT(!page_readable(fds, top));
+        TEST_ASSERT(page_readable(fds, top + page));
+
+        /* The heap local, in its room, then the control block, then the
+         * start block, all in the last page. */
+        TEST_ASSERT(p.allocated);
+        TEST_ASSERT(p.block_kept);
+        TEST_ASSERT_EQ(p.heap, p.heap_space);
+        TEST_ASSERT_EQ(p.heap_space % 64, (uintptr_t)0);
+        TEST_ASSERT(p.heap_space >= top + page);
+        TEST_ASSERT(p.heap_space + LC_TCB_HEAP_SPACE <= p.tcb);
+        TEST_ASSERT(p.tcb + sizeof(lc_tcb) <= end);
+        TEST_ASSERT(p.tls_kept);
+
+        /* The alternate stack the thread set, the one its block records,
+         * below the stack, the least stack and the guard between them. */
+        TEST_ASSERT_EQ(p.signal_stack_read, 0);
+        TEST_ASSERT_EQ(p.signal_stack.flags, 0);
+        TEST_ASSERT_EQ((uintptr_t)p.signal_stack.base, p.tcb_signal_stack);
+        TEST_ASSERT_EQ(p.signal_stack.size, p.tcb_signal_stack_size);
+        TEST_ASSERT(p.tcb_signal_stack >= base + thread_guard_below());
+        TEST_ASSERT(p.tcb_signal_stack + p.tcb_signal_stack_size + thread_guard_below() +
+                    lc_thread_min_stack_size() <= top);
+
+        lc_result r = lc_thread_join_result(&t);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, (int64_t)TOP_PROBE_RESULT);
+    }
+    (void)lc_kernel_close_file(fds[0]);
+    (void)lc_kernel_close_file(fds[1]);
+}
+
+/* The death test's thread, and what its handler checks. */
+static lc_thread past_top_thread;
+static volatile uintptr_t past_top;              /* the first byte past the stack's top */
+static volatile uintptr_t past_top_signal_low;   /* the thread's alternate stack */
+static volatile size_t    past_top_signal_size;
+
+/* Writes each byte from `from` up to `past`, which faults. Out of line, so
+ * that its own frame, below `from`, holds what it keeps that a register
+ * does not, and none of it is written. */
+[[gnu::noinline]] static void write_bytes_up_to(volatile uint8_t *from, volatile uint8_t *past) {
+    for (volatile uint8_t *at = from; at <= past; at++) *at = 0xee;
+}
+
+/* Runs up from a local of its frame, through the frames above it, to the
+ * stack's top and past it: the first byte past the top faults. */
+static int32_t write_past_stack_top(void *arg) {
+    (void)arg;
+    volatile uint8_t frame_mark = 0;
+    uintptr_t top = stack_top_above((uintptr_t)&frame_mark);
+    uintptr_t end = (uintptr_t)past_top_thread.stack_base + past_top_thread.stack_size;
+    TEST_ASSERT_EQ(top, end - 2 * lc_runtime_page_size());
+    lc_tcb *tcb = lc_tcb_self();
+    past_top_signal_low = (uintptr_t)tcb->signal_stack;
+    past_top_signal_size = tcb->signal_stack_size;
+    past_top = top;
+    write_bytes_up_to(&frame_mark, (volatile uint8_t *)top);
+    return 0;
+}
+
+/* The crash handler, which runs once the write past the top has faulted:
+ * at the first byte past the top, on the thread's own alternate stack. It
+ * says that the process is to die by SIGSEGV, as it then does, so that a
+ * death without it fails the test. */
+static void on_write_past_stack_top(int signo, const lc_signal_info *info, void *context) {
+    (void)context;
+    TEST_ASSERT_EQ(signo, LC_SIGSEGV);
+    TEST_ASSERT_EQ(info->addr, (uint64_t)past_top);
+    lc_signal_stack now = { 0 };
+    TEST_ASSERT_EQ(lc_kernel_set_signal_stack(NULL, &now), 0);
+    TEST_ASSERT_EQ(now.flags & SS_ONSTACK, SS_ONSTACK);
+    TEST_ASSERT_EQ((uintptr_t)now.base, past_top_signal_low);
+    uintptr_t here = (uintptr_t)&now;
+    TEST_ASSERT(here >= past_top_signal_low && here < past_top_signal_low + past_top_signal_size);
+    TEST_EXPECT_SIGNAL(LC_SIGSEGV);
+}
+
+/* A thread that writes upward from its frame past the top of its stack
+ * dies by SIGSEGV at the first byte past the top, the guard page's first,
+ * before it reaches its heap local, its control block or its start block.
+ * The test's process is made not dumpable, so that the death dumps no
+ * core where cores are on. */
+static void test_thread_write_past_its_stack_top_dies_at_the_guard(void) {
+    (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    TEST_REQUIRE_OK(lc_on_crash_info(on_write_past_stack_top));
+    TEST_REQUIRE_OK(lc_thread_create(&past_top_thread, write_past_stack_top, NULL));
+    lc_thread_join(&past_top_thread);
+    TEST_ASSERT(!"the write past the stack's top faulted");
+}
+
+#ifdef LC_FAULTINJECT
+/* The lines of /proc/self/maps, one a mapping, or -1. */
+static int64_t mapping_count(void) {
+    static char maps[1 << 16];
+    lc_sysret fd = lc_kernel_open_file("/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    lc_sysret n = lc_kernel_read_all((int32_t)fd, maps, sizeof maps);
+    (void)lc_kernel_close_file((int32_t)fd);
+    if (n <= 0 || n == (lc_sysret)sizeof maps) return -1;
+    int64_t lines = 0;
+    for (lc_sysret i = 0; i < n; i++) lines += maps[i] == '\n';
+    return lines;
+}
+
+/* The create maps the whole mapping with no access, then opens the
+ * alternate stack, the stack and the top blocks with an mprotect each.
+ * When any of the three fails, the create fails with LC_ERR_NOMEM, leaves
+ * the handle all zeros and unmaps the mapping, so the process has as many
+ * mappings as before; with none failing, a thread runs. */
+static void test_create_unmaps_it_all_when_a_part_cannot_be_opened(void) {
+    for (uint32_t nth = 1; nth <= 3; nth++) {
+        int64_t before = mapping_count();
+        TEST_REQUIRE(before > 0);
+        lc_fault_rule rule = { .nr = SYS_mprotect, .nth = nth, .count = 1, .error = LC_ERR_NOMEM };
+        lc_result armed = lc_fault_arm(&rule);
+        TEST_REQUIRE_OK(armed);
+        lc_thread t;
+        lc_result r = lc_thread_create(&t, noop_thread, NULL);
+        TEST_ASSERT_EQ(r.error, LC_ERR_NOMEM);
+        TEST_ASSERT_EQ(lc_fault_hits(armed.value), 1u);
+        TEST_ASSERT_EQ(t.tid, 0);
+        TEST_ASSERT_NULL(t.stack_base);
+        TEST_ASSERT_EQ(t.stack_size, (size_t)0);
+        lc_fault_reset();
+        TEST_ASSERT_EQ(mapping_count(), before);
+    }
+    lc_thread t;
+    TEST_REQUIRE_OK(lc_thread_create(&t, noop_thread, NULL));
+    lc_thread_join(&t);
+}
+#endif
 
 int main(int argc, char **argv, char **envp) {
     (void)envp;
@@ -1172,6 +1419,13 @@ int main(int argc, char **argv, char **envp) {
     /* the least stack, and the alternate signal stack beside it */
     TEST_RUN(test_least_stack_is_twice_the_signal_frame);
     TEST_RUN(test_thread_mapping_holds_its_signal_stack_and_guards);
+
+    /* the guard page over the stack, and the top blocks above it */
+    TEST_RUN(test_thread_top_blocks_lie_above_the_guard_over_its_stack);
+    TEST_RUN(test_thread_write_past_its_stack_top_dies_at_the_guard);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_create_unmaps_it_all_when_a_part_cannot_be_opened);
+#endif
 
     return test_main();
 }
