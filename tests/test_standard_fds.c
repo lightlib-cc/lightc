@@ -441,11 +441,17 @@ static void test_refuses_a_device_of_other_numbers(void) {
     SANDBOX_RUN(wrong_device_body, NULL, SANDBOX_DENY_SETGROUPS);
 }
 
-/* In a sandbox: /dev/null bound to this suite's own binary, a regular
- * file, refused for fd 1. */
+/* In a sandbox: a tmpfs on /dev, where /dev/null is a regular file,
+ * refused for fd 1. The file is made there, as a bind of a file from
+ * outside the sandbox's mount namespace, such as /proc/self/exe, which
+ * lies on a mount of the namespace the suite started in, fails with
+ * EINVAL. */
 static void regular_file_body(void *arg) {
     (void)arg;
-    TEST_REQUIRE_EQ(lc_kernel_mount("/proc/self/exe", "/dev/null", NULL, MS_BIND, NULL), 0);
+    TEST_REQUIRE_EQ(lc_kernel_mount("tmpfs", "/dev", "tmpfs", 0, NULL), 0);
+    lc_sysret made = lc_kernel_open_file("/dev/null", O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    TEST_REQUIRE(made >= 0);
+    (void)lc_kernel_close_file((int32_t)made);
     lc_file_info info;
     TEST_REQUIRE_OK(lc_file_stat("/dev/null", &info));
     TEST_ASSERT_EQ(info.type, (uint8_t)LC_DT_REG);

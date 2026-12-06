@@ -2,7 +2,7 @@
 
 A freestanding C runtime for Linux. No libc, no linker scripts from the system, no external dependencies. Everything from `_start` to `exit` is implemented from scratch using raw Linux syscalls.
 
-Targets x86_64 and aarch64. Built with `./configure tiny`, the hello-world example is a static binary of 997 bytes in CI's `x86_64 gcc 14 tiny` job, the setup of the stack protector included, and CI fails a commit that makes it larger than 2 KB (see below for where the number comes from).
+Targets x86_64 and aarch64. Built with `./configure tiny`, the hello-world example is a static binary of 1285 bytes in CI's `x86_64 gcc 14 tiny` job, the setup of the stack protector and the check of fds 0 to 2 for a program with privilege included, and CI fails a commit that makes it larger than 2 KB (see below for where the number comes from).
 
 `AGENTS.md` is the short guide to working on lightc or building on it, and `api/index.md` lists every public function.
 
