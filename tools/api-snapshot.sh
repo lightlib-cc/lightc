@@ -1328,6 +1328,9 @@ BEGIN {
     asm_sys["lc_thread_start"] = "clone exit";       asm_cb["lc_thread_start"] = 1
     asm_sys["lc_coroutine_switch"] = ""
     asm_sys["_start"] = "exit_group";                asm_cb["_start"] = 1
+    # What _start calls first, in start.S: fds 0 to 2 of a program that
+    # exec gave privilege.
+    asm_sys["lc_start_standard_fds"] = "fcntl openat fstat exit_group"
     # The entry of a static PIE: it relocates the program (src/reloc.c,
     # with no system call) and goes on as _start.
     asm_sys["_start_pie"] = "exit_group";            asm_cb["_start_pie"] = 1

@@ -153,6 +153,24 @@ jobs:
         run: |
           set -o pipefail
           ninja regress 2>&1 | tee build/regress.log
+      # fds 0, 1 and 2 of a set-id program (tests/setid_fds.sh), which only
+      # a set-id exec shows: build/setid_fds, run with them closed, must
+      # find AT_SECURE 0 and them still closed at main; a copy of it owned
+      # by root with the set-user-id bit, which sudo makes, and one with
+      # the set-group-id bit and a group of the runner's other than its
+      # own, each run with them closed, must find AT_SECURE 1, fd 0 open on
+      # /dev/full and fds 1 and 2 on /dev/null, as _start opens them, and
+      # their first open at fd 3 or above. The exit status of each run says
+      # which check failed, and the script says it in words. It fails where
+      # build/ is on a nosuid mount, which would make the set-id bits do
+      # nothing; the setgid run skips, exiting 77, only where the runner is
+      # in no other group. This also runs when a step above failed.
+      - name: Check fds 0 to 2 of a set-id program
+        if: ${{ !cancelled() }}
+        run: |
+          ninja build/setid_fds
+          sh tests/setid_fds.sh setuid
+          sh tests/setid_fds.sh setgid || [ $? -eq 77 ]
       # The examples that check their own results, and lightio_test: a
       # failed check makes its program exit 1 (see examples/checks.h).
       # heap.example skips its heap_pages_reclaimed check in release and
@@ -447,6 +465,15 @@ jobs:
             echo "A gating regress program skipped a test."
             exit 1
           fi
+      # As in the x86_64 cells, on arm64: fds 0 to 2 of a set-id copy of
+      # build/setid_fds, run with them closed. The aarch64-qemu job cannot
+      # run this, as qemu-user ignores the set-id bits.
+      - name: Check fds 0 to 2 of a set-id program
+        if: ${{ !cancelled() }}
+        run: |
+          ninja build/setid_fds
+          sh tests/setid_fds.sh setuid
+          sh tests/setid_fds.sh setgid || [ $? -eq 77 ]
       # As in the x86_64 cells: the hangs that the fork stress test looks
       # for are the native arm64 runner's to show. No test may skip here.
       - name: Run the fork stress test

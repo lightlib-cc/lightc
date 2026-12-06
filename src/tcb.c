@@ -15,7 +15,9 @@
  * (arch/x86_64/start.S). A program that never allocates, uses no TLS key,
  * scheduler or lightio loop, starts no thread and links no object with
  * code built with the stack protector links none of those, nor this, and
- * makes no system call before main.
+ * makes no system call before main, unless exec gave it privilege
+ * (AT_SECURE), when _start first makes sure fds 0 to 2 are open
+ * (lc_start_standard_fds, arch/x86_64/start.S).
  *
  * The stack protector. Code built with -fstack-protector-strong, as
  * lightc is and as distributions' compilers build by default, keeps a

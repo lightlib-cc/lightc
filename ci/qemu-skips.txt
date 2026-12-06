@@ -126,6 +126,15 @@ test_mount      9
 # child named ") (" is read from the line the kernel writes.
 test_time       2
 
+# test_standard_fds's three tests that make /dev/null and /dev/full
+# something else, a device of other numbers, a regular file and a symlink,
+# do so in sandboxes of tests/sandbox.h, whose user namespace qemu-user's
+# clone refuses, and its two that install a seccomp filter skip as
+# qemu-user runs no guest's filter: five, one SKIP: line each. Its other
+# tests of lc_start_standard_fds, on stacks it builds, run, so the suite
+# needs no place in the job's LIGHTC_TEST_ALLOW_SKIP.
+test_standard_fds 5
+
 # The regress programs of the async ring's and lightio's defects need
 # io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so
 # under qemu-user each of their tests skips. The job's
