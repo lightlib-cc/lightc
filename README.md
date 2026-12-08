@@ -4,6 +4,8 @@ A freestanding C runtime for Linux. No libc, no linker scripts from the system, 
 
 Targets x86_64 and aarch64. Built with `./configure tiny`, the hello-world example is a static binary of 1285 bytes in CI's `x86_64 gcc 14 tiny` job, the setup of the stack protector and the check of fds 0 to 2 for a program with privilege included, and CI fails a commit that makes it larger than 2 KB (see below for where the number comes from).
 
+**Documentation:** [lightc.lightlib.cc](https://lightc.lightlib.cc/) has the API reference and pages on the core and its conventions, the contracts, the heap, threads, coroutines and async I/O, and guides to migrating to each release since 0.1.1. The pages are this repository's `docs/` directory, published from `main`.
+
 `AGENTS.md` is the short guide to working on lightc or building on it, and `api/index.md` lists every public function.
 
 ## Building
