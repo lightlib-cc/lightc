@@ -236,6 +236,14 @@ lightc is built with `-fstack-protector-strong` in every mode, and `lightc.pc`'s
 
 A plugin built with the stack protector imports `__stack_chk_fail`, and on aarch64 `__stack_chk_guard`, and `lc_library_open` gives it the program's own, so its functions check their frames with the program's canary and end the process as the program's do ([Contracts](contracts.html#plugins)).
 
+### Stack clash probes {#stack-clash}
+
+lightc is also built with `-fstack-clash-protection` in every mode, and with GCC on aarch64 with `--param stack-clash-protection-guard-size=12`. A function so built whose frame is larger than a page touches the frame a page at a time as it makes it. Its stack pointer then cannot step over the guard below a stack into the mapping under it: its first touch past the stack's end faults on the guard, with SIGSEGV. Without the probes, a function with a large array, called when its stack is nearly full, moves its stack pointer past the guard in one step, and its writes land in whatever is mapped below.
+
+By default GCC on aarch64 probes only every 64 KiB, as it assumes a guard that large. A thread's stack has one, but a coroutine's stack has a guard of one page, `lc_coroutine_stack_map`'s, so lightc's code probes every 4 KiB. Clang probes every 4 KiB on both arches.
+
+As with the stack protector, `lightc.pc`'s Cflags name no such flag, so a program's own code gets its compiler's default. Ubuntu's GCC turns the probes on; clang and many distributions' GCC do not. A program whose functions have frames larger than a page and run on a coroutine's stack should be built with `-fstack-clash-protection`, and with GCC on aarch64 with the `--param` too.
+
 ## The syscall layer {#syscalls}
 
 `syscall.h` is the single point of contact with the kernel: seven argument-count trampolines, a wide set of named wrappers over them, and the constants they take. Syscall numbers differ per architecture (`arch/<arch>/syscall_nr.h`); the wrappers hide that.

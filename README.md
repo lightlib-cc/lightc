@@ -193,6 +193,8 @@ Override any flag with `-DLC_STATS=1` or `-DLC_STATS=0` at compile time. No stru
 
 Every mode builds the library, the tests and the examples with `-fstack-protector-strong`, and `lightc.pc`'s Cflags name no stack protector flag, so a program gets its compiler's default. `tcb.o` seeds the canary from `AT_RANDOM` before `main` and defines `__stack_chk_fail`, which ends the process by SIGABRT with one line to fd 2; a program links it when it links code built with the stack protector, unless it defines `__stack_chk_fail` itself, which it should not: on x86_64 one that then links no other object that needs `tcb.o` has no thread pointer, and its first function built with the stack protector faults (`-Wl,-u,lc_tcb_bootstrap_main` links it all the same). [The guide](docs/guide.html#stack-protector) says more.
 
+Every mode also builds them with `-fstack-clash-protection`, and with GCC on aarch64 with `--param stack-clash-protection-guard-size=12`. So a function whose frame is larger than a page touches it a page at a time as it makes it, and faults on a stack's guard instead of stepping over it, even on a coroutine's stack, which has a guard of one page. `lightc.pc`'s Cflags name neither, so a program's own code gets its compiler's default ([the guide](docs/guide.html#stack-clash)).
+
 Each object compiled with lightc's headers refers to the ABI tag `lc_abi_MAJOR_MINOR` of `<lightc/version.h>`, which `liblightc.a` defines, so a program built with the headers of one minor version does not link with the library of another. The reference is in `.lightc_abi`, a section that is not loaded, and release and tiny builds strip it; a shared object compiled with `-fPIC` has none.
 
 

@@ -763,6 +763,49 @@ static void test_coroutine_context_starts_in_its_inits_fp_mode(void) {
     TEST_ASSERT_EQ(main_after, (uint64_t)FP_UP);                    /* main's own */
 }
 
+/* A frame larger than the guard moves the stack pointer past it in one
+ * step. Every compile takes -fstack-clash-protection, and GCC on aarch64
+ * a probe distance of 4 KiB (configure), so a function touches its frame a
+ * page at a time as it makes it, and the first touch below the usable
+ * stack lands in the guard and dies of SIGSEGV, though writable memory
+ * lies right below the guard. Without the probes, or with GCC's 64 KiB
+ * apart on aarch64, the function's one write would land in that memory
+ * and nothing would fault. */
+#define LARGE_FRAME (256 * 1024)
+
+[[gnu::noinline]] static void make_large_frame(void) {
+    volatile uint8_t frame[LARGE_FRAME];
+    frame[0] = 1;                   /* its lowest byte, far below the guard */
+    /* The array's address escapes, so the compiler makes all of it: clang
+     * makes only the bytes a function touches of an array that stays its own. */
+    __asm__ volatile("" : : "r"(frame) : "memory");
+}
+
+static void large_frame_entry(void) {
+    make_large_frame();
+    for (;;) lc_coroutine_switch(&co_context, &main_context);
+}
+
+static void test_coroutine_large_frame_faults_at_the_guard(void) {
+    size_t page = lc_runtime_page_size();
+    /* Low to high: memory the frame's lowest byte falls in, the guard, and
+     * a usable stack of two pages: the layout of lc_coroutine_stack_map,
+     * with a writable mapping right below it. */
+    size_t below = LARGE_FRAME + page, usable = 2 * page;
+    size_t total = below + page + usable;
+    uint8_t *mapping = lc_kernel_map_memory(NULL, total, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    TEST_REQUIRE(mapping != MAP_FAILED);
+    uint8_t *guard = mapping + below;
+    TEST_REQUIRE_EQ(lc_kernel_protect_memory(guard, page, PROT_NONE), (lc_sysret)0);
+    lc_coroutine_context_init(&co_context, guard, page + usable, large_frame_entry);
+    uint64_t none[2] = { 0, 0 };    /* no core, as in the test above */
+    (void)lc_syscall4(SYS_prlimit64, 0, 4 /* RLIMIT_CORE */, (int64_t)none, 0);
+    (void)lc_kernel_prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    TEST_EXPECT_SIGNAL(LC_SIGSEGV);
+    lc_coroutine_switch(&main_context, &co_context);
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -812,6 +855,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_coroutine_stack_map_refuses_what_it_cannot_map);
     TEST_RUN(test_coroutine_context_switches_back_and_forth);
     TEST_RUN(test_coroutine_context_starts_in_its_inits_fp_mode);
+    TEST_RUN(test_coroutine_large_frame_faults_at_the_guard);
 
     return test_main();
 }

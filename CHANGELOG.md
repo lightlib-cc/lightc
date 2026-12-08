@@ -18,6 +18,8 @@
 
 ### Build and CI
 
+- Every mode builds the library, the tests and the examples with `-fstack-clash-protection`, and with GCC on aarch64 with `--param stack-clash-protection-guard-size=12`. So a function of lightc whose frame is larger than a page touches it a page at a time as it makes it, and faults on a stack's guard instead of stepping over it into the mapping below. GCC on aarch64 otherwise probes every 64 KiB, and a coroutine's stack has a guard of one page. Before, only a compiler that turns the probes on by default, as Ubuntu's GCC does, built them; many distributions' GCC and clang did not. They cost 74 bytes of code in the x86_64 release library and 76 in aarch64's, nothing in the tiny hello, and one store per page of such a frame. A new test of `test_coroutine` runs a function with a 256 KiB frame on a stack with writable memory right below its one-page guard, and fails unless it dies of SIGSEGV. `lightc.pc`'s Cflags name neither flag: `docs/guide.html` says when a program should.
+
 - The x86_64 jobs and the native arm64 job run `tests/setid_fds.sh`, which runs `build/setid_fds` with fds 0 to 2 closed three ways: as it is, as a setuid-root copy that sudo makes, and as a setgid copy with a group of the runner's. It fails unless the set-id copies find `AT_SECURE` 1, the three open on `/dev/full` and `/dev/null` at `main`, and their first open at fd 3 or above, and the plain program finds `AT_SECURE` 0 and the three still closed, and where `build/` is on a nosuid mount. A new suite, `test_standard_fds`, checks the startup's routine on stacks it builds.
 
 ### Deprecated

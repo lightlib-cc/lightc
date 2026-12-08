@@ -345,6 +345,26 @@ COMMON_FLAGS="-ffreestanding -nostdlib -nostartfiles -nodefaultlibs${ARCH_FLAGS:
 # neither, as before.
 COMMON_FLAGS="$COMMON_FLAGS -fstack-protector-strong"
 
+# Stack clash probes, in every mode and every compile, as the stack
+# protector is: a function whose frame is larger than a guard page touches
+# it a page at a time as it makes it, so that its stack pointer cannot step
+# over a guard into the mapping below, and the first touch past the stack
+# faults on the guard. Some distributions' GCC turns it on by default, as
+# Ubuntu's, which CI runs, does; others do not, nor does clang, so it is
+# named here so that every compiler builds the same. GCC on aarch64 probes once every 64 KiB, the guard it assumes
+# there, so it is told to probe every 4 KiB, as a coroutine's stack has a
+# guard of one page (src/coroutine.c), and so have main's crash stack and
+# spawn's child stack. Clang probes every 4 KiB there already and warns
+# that the --param is unused, so it gets the --param only when the
+# compiler takes it without a warning. test_coroutine's
+# test_coroutine_large_frame_faults_at_the_guard fails without the probes,
+# or with probes 64 KiB apart.
+COMMON_FLAGS="$COMMON_FLAGS -fstack-clash-protection"
+if [ "$ARCH" = aarch64 ] &&
+   printf 'int x;\n' | $CC -Werror -fstack-clash-protection --param stack-clash-protection-guard-size=12${SYSROOT:+ --sysroot=${SYSROOT}} -c -x c - -o /dev/null >/dev/null 2>&1; then
+    COMMON_FLAGS="$COMMON_FLAGS --param stack-clash-protection-guard-size=12"
+fi
+
 # The math functions' flags, which every source takes. -fno-math-errno, as
 # lightc has no errno and lightc.pc gives it to programs too: with it a
 # builtin such as __builtin_sqrtf is one instruction, and without it GCC
