@@ -4,10 +4,14 @@
  *
  * lc_kernel_openat2 and lc_openat_in open a path in a root with openat2's
  * RESOLVE_IN_ROOT: "..", "/" and symlinks, absolute ones too, stay in it,
- * and a magic link fails with LC_ERR_LOOP. Without openat2, which a
- * seccomp filter stands in for here, lc_openat_in fails with the filter's
- * errno and opens nothing. lc_file_write_all_at with LC_FILE_WRITE_IN_ROOT
- * writes in a root so. lc_directory_walk visits a tree depth first, with
+ * and a magic link fails with LC_ERR_LOOP, but one at the end of path
+ * with O_PATH | O_NOFOLLOW, which opens as itself. Without openat2, which
+ * a seccomp filter stands in for here, lc_openat_in fails with the
+ * filter's errno and opens nothing. lc_file_write_all_at with
+ * LC_FILE_WRITE_IN_ROOT writes in a root so, and lc_file_read_all_at with
+ * LC_FILE_READ_IN_ROOT reads in one so; each takes a regular file only,
+ * and refuses a FIFO, a directory or a device there before a byte is
+ * written or read. lc_directory_walk visits a tree depth first, with
  * an fd per level, and visits each symlink as one, also one that a rename
  * swaps in for a directory while it walks.
  *
@@ -27,6 +31,7 @@
 
 #include "test.h"
 #include <lightc/format.h>
+#include <lightc/heap.h>
 #include <lightc/io.h>
 #include <lightc/probe.h>
 #include <lightc/string.h>
@@ -740,6 +745,161 @@ static void test_file_write_all_at_relative(void) {
     TEST_ASSERT_EQ(lc_file_write_all_at((int32_t)base, "plain", "x", 1, 010000, 0).error, LC_ERR_INVAL);
     TEST_ASSERT(file_holds(AT_FDCWD, BASE "/plain", "p"));
     lc_kernel_close_file((int32_t)base);
+    remove_base();
+}
+
+/* ===== Regular files only: a read in a root, and what a root may hold =====
+ *
+ * lc_file_read_all_at with LC_FILE_READ_IN_ROOT looks path up as
+ * lc_openat_in does, and reads a regular file only. A plain write in a
+ * root writes a regular file only too: whatever else the lookup finds, a
+ * FIFO, a directory or a device, is refused before a byte is written or
+ * read. The device is /dev/null and /dev/zero, in the root "/", as a test
+ * cannot make one without privilege.
+ */
+
+/* lc_file_read_all_at(dirfd, path, flags, 4096)'s error; -1 when it read
+ * text, and -2 when it read something else, or failed and left a buffer. */
+static int32_t read_at(int32_t dirfd, const char *path, int32_t flags, const char *text) {
+    uint8_t *data = (uint8_t *)(uintptr_t)1;    /* not what the call leaves */
+    size_t size = 1;
+    lc_result r = lc_file_read_all_at(dirfd, path, flags, 4096, &data, &size);
+    if (r.error != 0) return data == NULL && size == 0 ? r.error : -2;
+    size_t length = lc_string_length(text);
+    bool same = size == length && r.value == (int64_t)length && lc_bytes_compare(data, text, length) == 0;
+    lc_heap_free(data);
+    return same ? -1 : -2;
+}
+
+/* With LC_FILE_READ_IN_ROOT, "..", "/" and ROOT's symlinks stay in it:
+ * a/up, abs and ../secret read ROOT/secret, where without it they read
+ * BASE/secret, and abs_out names a file under ROOT, which is not there. A
+ * symlink at the end is refused with LC_FILE_READ_NOFOLLOW, one on the way
+ * is followed in the root, and a magic link gives LC_ERR_LOOP. */
+static void test_file_read_all_at_in_root(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    const int32_t in_root = LC_FILE_READ_IN_ROOT;
+
+    /* Unconfined, the fixture leads out. */
+    TEST_ASSERT_EQ(read_at(root, "a/up", 0, "outside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "abs_out", 0, "outside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "../secret", 0, "outside"), -1);
+
+    TEST_ASSERT_EQ(read_at(root, "a/up", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "abs", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "../secret", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "/secret", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "abs_out", in_root, "inside"), LC_ERR_NOENT);
+    TEST_ASSERT_EQ(read_at(root, "abs", in_root | LC_FILE_READ_NOFOLLOW, "inside"), LC_ERR_LOOP);
+    TEST_ASSERT_EQ(read_at(root, "a/b/../up", in_root | LC_FILE_READ_NOFOLLOW, "inside"), LC_ERR_LOOP);
+    TEST_ASSERT_EQ(read_at(root, "abs_dir/secret", in_root | LC_FILE_READ_NOFOLLOW, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "etc", in_root, "x"), LC_ERR_ISDIR);
+
+    /* The magic links of a root that holds /proc: followed without the
+     * flag, refused with it. */
+    int32_t slash = open_dir("/");
+    TEST_REQUIRE(slash >= 0);
+    TEST_ASSERT_EQ(read_at(slash, "proc/self/cwd/" BASE "/secret", 0, "outside"), -1);
+    TEST_ASSERT_EQ(read_at(slash, "proc/self/cwd/" BASE "/secret", in_root, "outside"), LC_ERR_LOOP);
+    lc_kernel_close_file(slash);
+
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/* In a root, a plain write and a read refuse what is not a regular file,
+ * and leave no fd open: a FIFO gives the write LC_ERR_NXIO while no reader
+ * holds it, as its open does with O_NONBLOCK, and LC_ERR_NODEV once one
+ * does, and the reader then finds no byte; it gives the read LC_ERR_NODEV
+ * either way. A directory gives LC_ERR_ISDIR, a device LC_ERR_NODEV.
+ * Without the root, a plain write still opens what is there, as /dev/null.
+ * An atomic write in the root replaces the FIFO, never opening it. */
+static void test_in_root_refuses_what_is_not_regular(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(root, "fifo", S_IFIFO | 0600, 0), 0);
+    const int32_t in_root = LC_FILE_WRITE_IN_ROOT;
+    int32_t fds = open_fds();
+
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "fifo", "x", 1, 0644, in_root).error, LC_ERR_NXIO);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "fifo", "x", 1, 0, LC_FILE_WRITE_EXISTING | in_root).error,
+                   LC_ERR_NXIO);
+    TEST_ASSERT_EQ(read_at(root, "fifo", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_NODEV);
+    lc_sysret reader = lc_kernel_open_file(ROOT "/fifo", O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    TEST_REQUIRE(reader >= 0);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "fifo", "x", 1, 0644, in_root).error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "/fifo", "x", 1, 0644, LC_FILE_WRITE_NOFOLLOW | in_root).error,
+                   LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_at(root, "fifo", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_NODEV);
+    char byte = 0;
+    TEST_ASSERT_EQ(lc_kernel_read_bytes((int32_t)reader, &byte, 1), 0);    /* no byte, no writer left */
+    lc_kernel_close_file((int32_t)reader);
+
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "outside", "x", 1, 0644, in_root).error, LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "etc", "x", 1, 0644, in_root).error, LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(read_at(root, "outside", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_ISDIR);
+
+    int32_t slash = open_dir("/");
+    TEST_REQUIRE(slash >= 0);
+    TEST_ASSERT_EQ(lc_file_write_all_at(slash, "dev/null", "x", 1, 0, LC_FILE_WRITE_EXISTING | in_root).error,
+                   LC_ERR_NODEV);
+    TEST_ASSERT_EQ(lc_file_write_all_at(slash, "/dev/null", "x", 1, 0644, in_root).error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_at(slash, "dev/zero", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_NODEV);
+    TEST_ASSERT_OK(lc_file_write_all_at(slash, "dev/null", "x", 1, 0, LC_FILE_WRITE_EXISTING));
+    lc_kernel_close_file(slash);
+    TEST_ASSERT_EQ(open_fds(), fds);
+
+    TEST_ASSERT_OK(lc_file_write_all_at(root, "fifo", "atomic", 6, 0644, LC_FILE_WRITE_ATOMIC | in_root));
+    TEST_ASSERT_EQ(type_at(root, "fifo"), LC_DT_REG);
+    TEST_ASSERT(file_holds(root, "fifo", "atomic"));
+
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/* A magic link at the end of path, with O_PATH | O_NOFOLLOW, opens as
+ * itself, as openat2(2) has it for RESOLVE_NO_MAGICLINKS: the fd is an
+ * O_PATH one of the link, which statx sees as a symlink. Without O_PATH,
+ * or without O_NOFOLLOW, it gives LC_ERR_LOOP, and so does one on the way
+ * with any flags. The links are /proc/self's cwd, root and fd/N, which
+ * qemu-user does not stand in for. */
+static void test_openat_in_magic_link_at_the_end_with_o_path(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    lc_sysret proc = lc_kernel_open_file("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(proc >= 0);
+    lc_sysret mine = lc_kernel_open_file(BASE "/secret", O_RDONLY | O_CLOEXEC, 0);
+    TEST_REQUIRE(mine >= 0);
+    char fd_path[32];
+    lc_format f = lc_format_start(fd_path, sizeof fd_path);
+    lc_format_add_text(&f, "fd/");
+    lc_format_add_signed(&f, mine);
+    lc_format_finish(&f);
+
+    const char *const links[] = { "cwd", "root", fd_path };
+    for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) {
+        lc_result r = lc_openat_in((int32_t)proc, links[i], O_PATH | O_NOFOLLOW, 0);
+        TEST_ASSERT_OK(r);
+        if (r.error == 0) {
+            lc_file_info info;
+            TEST_ASSERT_OK(lc_file_stat_fd((int32_t)r.value, &info));
+            TEST_ASSERT_EQ(info.type, LC_DT_LNK);
+            TEST_ASSERT_EQ(lc_kernel_fcntl((int32_t)r.value, F_GETFD, 0), (lc_sysret)FD_CLOEXEC);
+            lc_kernel_close_file((int32_t)r.value);
+        }
+        TEST_ASSERT_EQ(lc_openat_in((int32_t)proc, links[i], O_PATH, 0).error, LC_ERR_LOOP);
+        TEST_ASSERT_EQ(lc_openat_in((int32_t)proc, links[i], O_RDONLY | O_NOFOLLOW, 0).error, LC_ERR_LOOP);
+    }
+    TEST_ASSERT_EQ(lc_openat_in((int32_t)proc, "cwd/" BASE "/secret", O_PATH | O_NOFOLLOW, 0).error,
+                   LC_ERR_LOOP);
+
+    lc_kernel_close_file((int32_t)mine);
+    lc_kernel_close_file((int32_t)proc);
     remove_base();
 }
 
@@ -1608,6 +1768,9 @@ int main(int argc, char **argv, char **envp) {
 #endif
     TEST_RUN(test_file_write_all_at_in_root);
     TEST_RUN(test_file_write_all_at_relative);
+    TEST_RUN(test_file_read_all_at_in_root);
+    TEST_RUN(test_in_root_refuses_what_is_not_regular);
+    TEST_RUN(test_openat_in_magic_link_at_the_end_with_o_path);
 
     /* The walk */
     TEST_RUN(test_walk_visits_each_entry_in_order);

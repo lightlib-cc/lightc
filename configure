@@ -779,6 +779,9 @@ ${*:+  libs = $*
     hosted_source io
     hosted_source log
     hosted_source version
+    # io.c and log.c open a regular file by path with file_map.c's
+    # lc_io_open_regular and lc_io_regular (src/io_internal.h).
+    hosted_source file_map
     # fuzz_inflate's: the decoder of <lightc/deflate.h> and the CRC-32 that
     # checks each gzip member's output.
     hosted_source inflate

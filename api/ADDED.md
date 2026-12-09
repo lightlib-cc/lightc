@@ -7,12 +7,12 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.2 | not out yet | 20299 | 1 | 4 | 0 |
+| 0.2.2 | not out yet | 20299 | 2 | 5 | 0 |
 | 0.2.1 | 2026-12-04 | 20199 | 3 | 11 | 2 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 101 | 239 | 51 |
+| All | | | 102 | 240 | 51 |
 
 ## 0.2.2, not out yet
 
@@ -24,6 +24,7 @@ What the tree has added since 0.2.1. Until 0.2.2 is out, its macros may still ch
 | `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_stack_map` | `lightc/coroutine.h` | Map a stack for a coroutine: `usable` bytes above a PROT_NONE guard of one page, so that an overflow faults where it starts instead of running into the mapping below. |
 | `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_stack_unmap` | `lightc/coroutine.h` | Unmap a stack that lc_coroutine_stack_map mapped, given the base and *total that call gave. |
 | `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_switch` | `lightc/coroutine.h` | Save the calling context into `save` and enter the one in `restore`, which goes on from where it last called this, or, the first time, enters the entry of lc_coroutine_context_init. |
+| `LC_HAS_FILE_READ_ALL_AT` | `lc_file_read_all_at` | `lightc/io.h` | Read the whole of the regular file at path, at most max_size bytes, into a heap-allocated buffer: anything that is not a regular file is refused before a byte is read. |
 
 ## 0.2.1, 2026-12-04
 

@@ -24,10 +24,23 @@
  * (DT_RELA, DT_JMPREL and DT_RELR; RELATIVE, GLOB_DAT, JUMP_SLOT and
  * R_X86_64_64 or R_AARCH64_ABS64), makes PT_GNU_RELRO read-only, then runs
  * DT_INIT and .init_array. The file is open close-on-exec while it reads
- * it. It fails, and leaves nothing mapped, with
- *   the kernel's errno    when open, read, lseek, mmap or mprotect fails:
- *                         ENOENT, EACCES, ENOTDIR, EISDIR for a directory,
- *                         ENOMEM and the rest;
+ * it. It loads a regular file only: it opens path with O_NONBLOCK and
+ * O_NOCTTY, so that the open of a FIFO does not wait for a writer and a
+ * terminal never becomes the controlling one, and checks what it opened
+ * with one statx of the fd before it reads a byte. The open reaches what
+ * path names before the refusal, as lc_file_map's does: a device's driver
+ * sees an open and a close. It fails, and leaves nothing mapped, with
+ *   LC_ERR_ISDIR          for a directory;
+ *   LC_ERR_NODEV          for any other file that is not regular, as a FIFO
+ *                         or a device;
+ *   LC_ERR_AGAIN          for a file that another process holds a lease
+ *                         on, as fcntl(2) has it: the open, with
+ *                         O_NONBLOCK, does not wait for the lease's break;
+ *   LC_ERR_NODATA         when the statx that checks the file gives no
+ *                         type;
+ *   the kernel's errno    when open, statx, read, lseek, mmap or mprotect
+ *                         fails: ENOENT, EACCES, ENOTDIR, ENXIO for a
+ *                         socket, ENOMEM and the rest;
  *   LC_ERR_UNSUPPORTED    for what a valid library may need and the loader
  *                         does not do: thread-local storage (PT_TLS,
  *                         DF_STATIC_TLS, a TLS relocation), IFUNC (an

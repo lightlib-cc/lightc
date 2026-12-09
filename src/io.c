@@ -3,6 +3,7 @@
 #include <lightc/string.h>
 #include <lightc/heap.h>
 #include "kernel.h"          /* struct linux_dirent64, struct statx */
+#include "io_internal.h"     /* lc_io_open_regular, lc_io_regular */
 
 /* ========================================================================
  * Buffered Writer
@@ -325,7 +326,10 @@ lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_siz
     *out_data = NULL;
     *out_size = 0;
 
-    lc_sysret fd_ret = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    /* Whatever path names: a FIFO's open waits for a writer, and a device
+     * is read as it gives. O_NOCTTY, so that a terminal's open does not
+     * make it the caller's controlling one. */
+    lc_sysret fd_ret = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC | O_NOCTTY, 0);
     if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
     int32_t fd = (int32_t)fd_ret;
 
@@ -368,6 +372,93 @@ lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_siz
     return lc_ok((int64_t)len);
 }
 
+#define FILE_READ_FLAGS (LC_FILE_READ_NOFOLLOW | LC_FILE_READ_IN_ROOT)
+
+/* Each read flag means what its write twin means, with its value. */
+_Static_assert(LC_FILE_READ_NOFOLLOW == LC_FILE_WRITE_NOFOLLOW &&
+               LC_FILE_READ_IN_ROOT == LC_FILE_WRITE_IN_ROOT, "a read flag has its write twin's value");
+
+/* The first allocation of lc_file_read_all_at when the file gives no size,
+ * or 0, as /proc's do. */
+#define FILE_READ_FIRST 4096
+
+/* Read the regular file that fd is open on to its end, into a buffer of at
+ * most max_size bytes: lc_file_read_all_at once it has opened. hint is the
+ * size statx gave, or UINT64_MAX for none. Closes nothing. */
+static lc_result read_bounded(int32_t fd, uint64_t hint, size_t max_size, uint8_t **out_data,
+                              size_t *out_size) {
+    /* Not trusted, as lc_file_read_all does not: a sysfs attribute gives a
+     * page whatever it holds, and /proc's files 0. One byte more than a
+     * right one reaches the end of the file without a reallocation. */
+    size_t first = (hint == 0 || hint == UINT64_MAX) ? FILE_READ_FIRST : (size_t)hint + 1;
+    if (first > max_size) first = max_size;
+
+    uint8_t *buf = NULL;
+    size_t cap = 0, len = 0;
+    for (;;) {
+        if (len == max_size) {
+            /* The buffer never grows past max_size: one byte more, read on
+             * the stack, tells a file of exactly max_size from a larger
+             * one. With max_size 0 it is the only read, and nothing is
+             * allocated. len never reaches SIZE_MAX: the heap runs out
+             * first. */
+            uint8_t past;
+            lc_sysret n = lc_kernel_read_retry(fd, &past, 1);
+            if (n != 0) {
+                lc_heap_free(buf);
+                return lc_err(n < 0 ? (int32_t)(-n) : LC_ERR_FBIG);
+            }
+            break;
+        }
+        if (len == cap) {
+            size_t grown = cap == 0 ? first : (cap > max_size / 2 ? max_size : cap * 2);
+            lc_result_ptr g = buf == NULL ? lc_heap_allocate(grown) : lc_heap_reallocate(buf, grown);
+            if (lc_ptr_is_err(g)) {
+                lc_heap_free(buf);
+                return lc_err(LC_ERR_NOMEM);
+            }
+            buf = g.value;
+            cap = grown;
+        }
+        lc_sysret n = lc_kernel_read_retry(fd, buf + len, cap - len);
+        if (n < 0) {
+            lc_heap_free(buf);
+            return lc_err((int32_t)(-n));
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    if (len == 0) {
+        lc_heap_free(buf);
+        return lc_ok(0);
+    }
+    *out_data = buf;
+    *out_size = len;
+    return lc_ok((int64_t)len);
+}
+
+/* The open of a regular file in a root, below with the other opens in one. */
+static lc_sysret open_regular_in(int32_t root_fd, const char *path, int32_t open_flags, int32_t mode,
+                                 uint64_t *size);
+
+lc_result lc_file_read_all_at(int32_t dirfd, const char *path, int32_t flags, size_t max_size,
+                              uint8_t **out_data, size_t *out_size) {
+    *out_data = NULL;
+    *out_size = 0;
+    if (path == NULL || (flags & ~FILE_READ_FLAGS) != 0) return lc_err(LC_ERR_INVAL);
+
+    /* A regular file, or the open's error, or the refusal of what it found:
+     * nothing is read from anything else. */
+    int32_t open_flags = O_RDONLY | ((flags & LC_FILE_READ_NOFOLLOW) ? O_NOFOLLOW : 0);
+    uint64_t hint = 0;
+    lc_sysret fd_ret = (flags & LC_FILE_READ_IN_ROOT) ? open_regular_in(dirfd, path, open_flags, 0, &hint)
+                                                      : lc_io_open_regular(dirfd, path, open_flags, 0, &hint);
+    if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
+    lc_result result = read_bounded((int32_t)fd_ret, hint, max_size, out_data, out_size);
+    lc_kernel_close_file((int32_t)fd_ret);
+    return result;
+}
+
 /* --- Opening in a root, which the writes below take too --- */
 
 /* How many times lc_openat_in makes openat2 while it gives EAGAIN. */
@@ -406,6 +497,16 @@ static lc_sysret open_relative(int32_t dirfd, const char *path, int32_t open_fla
     return lc_kernel_open_file_at(dirfd, path, open_flags, mode);
 }
 
+/* lc_io_open_regular's open, made in the root dirfd is open on, as
+ * open_relative makes it: openat_in with O_NONBLOCK and O_NOCTTY, which
+ * src/file_map.c's open adds too, and the O_CLOEXEC that openat_in adds,
+ * then lc_io_regular's check of what it found. The fd of a regular file,
+ * or -errno with nothing left open. */
+static lc_sysret open_regular_in(int32_t root_fd, const char *path, int32_t open_flags, int32_t mode,
+                                 uint64_t *size) {
+    return lc_io_regular(open_relative(root_fd, path, open_flags | O_NONBLOCK | O_NOCTTY, mode, true), size);
+}
+
 /* Write the whole of data to the file that the open opened, fd_ret, or
  * fail with the open's error, and close it: lc_file_write_all, and
  * lc_file_write_all_at without LC_FILE_WRITE_ATOMIC. The caller opens, so
@@ -426,7 +527,9 @@ static lc_result file_write_opened(lc_sysret fd_ret, const void *data, size_t si
 }
 
 lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
-    return file_write_opened(lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644),
+    /* O_NOCTTY, as every open of a path in lightc has it, though the
+     * kernel gives a write-only open no controlling terminal anyway. */
+    return file_write_opened(lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOCTTY, 0644),
                              data, size);
 }
 
@@ -592,10 +695,17 @@ lc_result lc_file_write_all_at(int32_t dirfd, const char *path, const void *data
         if (flags & LC_FILE_WRITE_EXISTING) return lc_err(LC_ERR_INVAL);
         return write_atomic(dirfd, path, data, size, mode, flags);
     }
-    int32_t open_flags = O_WRONLY | O_TRUNC | O_CLOEXEC;
+    int32_t open_flags = O_WRONLY | O_TRUNC;
     if (!(flags & LC_FILE_WRITE_EXISTING)) open_flags |= O_CREAT;
     if (flags & LC_FILE_WRITE_NOFOLLOW) open_flags |= O_NOFOLLOW;
-    return file_write_opened(open_relative(dirfd, path, open_flags, mode, (flags & LC_FILE_WRITE_IN_ROOT) != 0),
+    /* In a root, a regular file or the open's error, before any byte is
+     * written. Elsewhere whatever the caller's path names, as /dev/null or
+     * a FIFO of its own, with O_NOCTTY, as every open of a path in lightc
+     * has it, though the kernel gives a write-only open no controlling
+     * terminal anyway. */
+    if (flags & LC_FILE_WRITE_IN_ROOT)
+        return file_write_opened(open_regular_in(dirfd, path, open_flags, mode, NULL), data, size);
+    return file_write_opened(lc_kernel_open_file_at(dirfd, path, open_flags | O_CLOEXEC | O_NOCTTY, mode),
                              data, size);
 }
 

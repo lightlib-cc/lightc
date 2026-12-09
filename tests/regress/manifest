@@ -135,3 +135,11 @@ CORO-mxcsr              gating
 # B.3: the stack protector's canary at %fs:0x28, the heap local's word until
 # the control block
 HEAP-ssp-canary         gating
+
+# S.7: the opens of a regular file by path, each of which took whatever the
+# path named: the plain write in a root, the read of a path someone else
+# chose, the plugin's and the log's
+SEC-fs-1                gating
+SEC-fs-4                gating
+SEC-loader-3            gating
+SEC-parsers-1           gating

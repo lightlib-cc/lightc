@@ -1,0 +1,1 @@
+-Wl,--wrap=lc_heap_allocate

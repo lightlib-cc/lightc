@@ -107,6 +107,7 @@ T lc_file_get_size
 T lc_file_is_directory
 T lc_file_map
 T lc_file_read_all
+T lc_file_read_all_at
 T lc_file_remove_durable
 T lc_file_stat
 T lc_file_stat_at
@@ -171,6 +172,8 @@ T lc_heap_tls_slots
 T lc_heap_trim
 T lc_inflate_start
 T lc_inflate_step
+T lc_io_open_regular
+T lc_io_regular
 T lc_kernel_clone
 T lc_kernel_execute
 T lc_kernel_fork

@@ -139,11 +139,94 @@ bool lc_reader_is_end(const lc_reader *reader);
 /* Read an entire file into a heap-allocated buffer, up to EOF: the size the
  * file reports is not trusted, so /proc and /sys files, and files that grow
  * or shrink meanwhile, read whole.
+ * It opens whatever path names, as a program's own paths want, with
+ * O_NOCTTY, so that a terminal never becomes the caller's controlling one:
+ * the open of a FIFO waits for a writer, and a device is read for as long
+ * as it gives bytes, so /dev/zero is read until memory runs out. For a
+ * path in a tree that others can write, or a file of no known bound,
+ * lc_file_read_all_at reads a regular file only, and at most the bytes
+ * the caller gives it.
  * Caller must lc_heap_free(*out_data) when done.
  * value = bytes read on success. */
 [[nodiscard]] lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_size);
 
+/* lc_file_read_all_at's flags, lightc's own, which never reach the kernel:
+ * each has the value of its LC_FILE_WRITE_ twin below, and means for the
+ * read what that means for a plain write. */
+#define LC_FILE_READ_NOFOLLOW   0x1
+#define LC_FILE_READ_IN_ROOT    0x10
+
+/*
+ * Read the whole of the regular file at path, at most max_size bytes, into
+ * a heap-allocated buffer: anything that is not a regular file is refused
+ * before a byte is read.
+ *
+ * path is relative to the directory dirfd is open on, as
+ * lc_file_write_all_at has it: an absolute path is looked up as is, and
+ * AT_FDCWD is the current directory. The flags:
+ *   LC_FILE_READ_NOFOLLOW  a symlink at the end of path gives LC_ERR_LOOP;
+ *                          one on the way is followed.
+ *   LC_FILE_READ_IN_ROOT   look path up in the root dirfd is open on, as
+ *                          lc_openat_in does (see Opening in a Root
+ *                          below): "/", ".." and symlinks, the one at the
+ *                          end of path too, never lead out of it. Without
+ *                          openat2 it fails as lc_openat_in does, with
+ *                          LC_ERR_NOSYS or LC_ERR_PERM, and reads nothing.
+ *
+ * It is the read for a path that someone else can choose, as a file in a
+ * user's home, in a container's root or in a directory that others can
+ * write: it opens with O_NONBLOCK, O_NOCTTY and O_CLOEXEC, then checks with
+ * one statx of the fd, not of path, that what the open found is a regular
+ * file, whatever is renamed to path meanwhile. So the open of a FIFO
+ * returns at once, with a writer or none, and is refused; a terminal never
+ * becomes the caller's controlling one; and a device is refused before it
+ * is read, though its driver sees the open and a close.
+ *
+ * It reads until the end of the file, as lc_file_read_all does: the size
+ * statx gives is not trusted, as /proc's files give 0 and every attribute
+ * of /sys a page. The buffer never holds more than max_size bytes: when it
+ * has max_size, one byte more is asked for, and a file that gives it is
+ * too large. So max_size 0 reads only an empty file, and takes no memory;
+ * and SIZE_MAX sets no bound but the heap's, whose failure gives
+ * LC_ERR_NOMEM. A file that grows while it is read is read as far as it
+ * is when the read reaches its end.
+ *
+ * value = the bytes read, also *out_size, and *out_data the buffer, which
+ * the caller frees with lc_heap_free. An empty file gives 0 and NULL, and
+ * leaves nothing allocated, as lc_file_read_all does. On an error
+ * *out_data is NULL and *out_size 0, and nothing is left allocated. The
+ * errors:
+ *   LC_ERR_INVAL  a NULL path, or a flag other than these two, before any
+ *                 system call.
+ *   LC_ERR_FBIG   the file holds more than max_size bytes.
+ *   LC_ERR_ISDIR  a directory.
+ *   LC_ERR_NODEV  any other file that is not regular: a FIFO, or a device,
+ *                 as /dev/null.
+ *   LC_ERR_NXIO   a socket, which no open opens.
+ *   LC_ERR_LOOP   a symlink at the end of path with LC_FILE_READ_NOFOLLOW,
+ *                 a magic link with LC_FILE_READ_IN_ROOT, or too many
+ *                 symlinks.
+ *   LC_ERR_AGAIN  a regular file whose read would wait, as /proc/kmsg's
+ *                 with nothing in it; one that another process holds a
+ *                 lease on, whose break the open would wait for, as
+ *                 fcntl(2) has it; or, with LC_FILE_READ_IN_ROOT, a lookup
+ *                 that lc_openat_in tried 32 times.
+ *   LC_ERR_NOMEM  the heap cannot hold what was read.
+ *   and the errno of the open or the read: LC_ERR_NOENT, LC_ERR_NOTDIR,
+ *   LC_ERR_ACCES, LC_ERR_IO, and LC_ERR_NOSYS or LC_ERR_PERM where openat2
+ *   is not there; or of the statx that checks the file, or LC_ERR_NODATA
+ *   when it gives no type.
+ *
+ * It takes the buffer from lightc's heap, whose locks make it not
+ * async-signal-safe: neither a signal handler nor the child of a raw clone
+ * may call it.
+ */
+[[nodiscard]] lc_result lc_file_read_all_at(int32_t dirfd, const char *path, int32_t flags, size_t max_size,
+                                            uint8_t **out_data, size_t *out_size);
+
 /* Write a buffer to a file (creates or truncates).
+ * It opens whatever path names, with O_NOCTTY: Safe File Writes below says
+ * what that means, and which write is for a tree that others can write.
  * value = bytes written on success. */
 [[nodiscard]] lc_result lc_file_write_all(const char *path, const void *data, size_t size);
 
@@ -190,10 +273,15 @@ bool lc_reader_is_end(const lc_reader *reader);
  *                           open on, and with lc_file_write_all_flags the
  *                           current one. "/", ".." and symlinks, the one at
  *                           the end of path too, then never lead out of it.
- *                           A plain write opens the file so; an atomic one
- *                           opens the directory that holds path so, and its
- *                           steps then name single entries of it, which
- *                           follow no symlink. Without openat2 it fails as
+ *                           A plain write opens the file so, and writes a
+ *                           regular file only: it opens with O_NONBLOCK,
+ *                           so that a FIFO's open does not wait, and checks
+ *                           what it opened with one statx of the fd, so
+ *                           anything else is refused before a byte is
+ *                           written. An atomic one opens the directory
+ *                           that holds path so, and its steps then name
+ *                           single entries of it, which follow no symlink.
+ *                           Without openat2 it fails as
  *                           lc_openat_in does, with LC_ERR_NOSYS or
  *                           LC_ERR_PERM, and writes nothing: it never falls
  *                           back to a lookup that could leave the root.
@@ -205,6 +293,20 @@ bool lc_reader_is_end(const lc_reader *reader);
  * does; an atomic one makes a new file, whose mode is mode less the umask,
  * whose owner is the caller, and which has no link but path: a hard link
  * to the old file keeps the old content.
+ *
+ * A plain write without LC_FILE_WRITE_IN_ROOT opens whatever path names,
+ * as lc_file_write_all does, with O_NOCTTY, as every open of a path in
+ * lightc has it, though the kernel gives a write-only open no controlling
+ * terminal anyway: the open of a FIFO waits for a reader, and a device
+ * gets the bytes, as /dev/null does, and a symlink to one leads there
+ * unless the call has LC_FILE_WRITE_NOFOLLOW. That is what a
+ * program wants of its own paths. For a path in a tree that others can
+ * write, as a user's home or a container's root, the write is one in a
+ * root, with LC_FILE_WRITE_IN_ROOT: a plain one writes only a regular file
+ * that the lookup finds in the root, and an atomic one, the more so, never
+ * opens the file at path at all, but makes a new one that it renames over
+ * it, so it writes neither a FIFO nor a device, nor a file that another
+ * name links to.
  *
  * An atomic write works in the directory that holds path, which must let
  * the caller write it and search it, and read it unless the call has
@@ -249,6 +351,16 @@ bool lc_reader_is_end(const lc_reader *reader);
  *   with LC_FILE_WRITE_IN_ROOT: LC_ERR_NOSYS or LC_ERR_PERM where openat2
  *                 is not there, and lc_openat_in's errors, such as
  *                 LC_ERR_LOOP for a magic link, before anything is made.
+ *                 A plain write refuses what is not a regular file before
+ *                 a byte is written: LC_ERR_ISDIR for a directory,
+ *                 LC_ERR_NXIO for a FIFO that no reader holds, or a
+ *                 socket, and LC_ERR_NODEV for a FIFO that a reader holds
+ *                 or any other file, as a device. What the open reaches,
+ *                 it reaches before the refusal: a device's driver sees an
+ *                 open and a close, and a FIFO's reader the end of a
+ *                 writer that wrote nothing. Its open gives LC_ERR_AGAIN
+ *                 for a file that another process holds a lease on, as
+ *                 fcntl(2) has it, rather than wait for the lease's break.
  *   a plain write's: the errno of the open, such as LC_ERR_NOENT,
  *                 LC_ERR_LOOP, LC_ERR_ISDIR or LC_ERR_ACCES, or of the
  *                 write, such as LC_ERR_NOSPC, LC_ERR_FBIG or LC_ERR_IO; a
@@ -326,7 +438,13 @@ bool lc_reader_is_end(const lc_reader *reader);
  *     unless flags has O_NOFOLLOW, which then gives LC_ERR_LOOP;
  *   - a magic link, such as /proc/self/exe or /proc/self/fd/N where the
  *     root holds a /proc, gives LC_ERR_LOOP, as it leads to its file
- *     whatever its path, outside the root too;
+ *     whatever its path, outside the root too. One at the end of path with
+ *     O_PATH | O_NOFOLLOW is the exception, as openat2(2) has it for
+ *     RESOLVE_NO_MAGICLINKS: the call opens the link itself, not what it
+ *     leads to, and gives an O_PATH fd of the link, which statx and
+ *     readlinkat with an empty path take. That fd is not to be opened
+ *     again through /proc/self/fd/N: such an open is a lookup of its own,
+ *     which no root confines;
  *   - a mount point in the root is crossed, as the lookup of a process
  *     rooted there crosses it: a bind mount of a directory from outside
  *     leads there. lc_kernel_openat2 with RESOLVE_NO_XDEV refuses that.
@@ -363,11 +481,12 @@ bool lc_reader_is_end(const lc_reader *reader);
  * less the umask, and must be 0 without them, or LC_ERR_INVAL, as openat2
  * has it. value = the fd. The errors are openat2's, such as LC_ERR_NOENT,
  * LC_ERR_NOTDIR, LC_ERR_ACCES, LC_ERR_EXIST with O_CREAT | O_EXCL, and
- * LC_ERR_LOOP for a magic link, for a symlink at the end with O_NOFOLLOW,
- * or for too many symlinks; LC_ERR_XDEV where the file it found was moved
- * out of the root while it looked, which the kernel checks last; and
- * LC_ERR_NOSYS or LC_ERR_PERM without openat2, and LC_ERR_AGAIN after 32
- * tries. The section above says the rest.
+ * LC_ERR_LOOP for a magic link (one at the end of path with O_PATH |
+ * O_NOFOLLOW opens: the section above says as what), for a symlink at the
+ * end with O_NOFOLLOW, or for too many symlinks; LC_ERR_XDEV where the
+ * file it found was moved out of the root while it looked, which the
+ * kernel checks last; and LC_ERR_NOSYS or LC_ERR_PERM without openat2,
+ * and LC_ERR_AGAIN after 32 tries. The section above says the rest.
  */
 [[nodiscard]] lc_result lc_openat_in(int32_t root_fd, const char *path, int32_t flags, int32_t mode);
 

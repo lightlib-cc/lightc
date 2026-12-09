@@ -646,6 +646,21 @@ static void case_lc_file_read_all(void) {
     (void)lc_file_read_all("/proc/self/stat", &data, &size);
 }
 static void case_lc_file_write_all(void) { enter(); (void)lc_file_write_all("/dev/null", "x", 1); }
+/*
+ * Three reads, which together make every call the function can make: of a
+ * /proc file whole, with openat, statx, read, close and the heap's calls;
+ * of the same in the root "/", with openat2; and of /dev/null, which the
+ * statx refuses.
+ */
+static void case_lc_file_read_all_at(void) {
+    uint8_t *data;
+    size_t size;
+    int32_t slash = (int32_t)lc_kernel_open_file("/", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    enter();
+    (void)lc_file_read_all_at(AT_FDCWD, "/proc/self/stat", 0, 1 << 20, &data, &size);
+    (void)lc_file_read_all_at(slash, "proc/self/stat", LC_FILE_READ_IN_ROOT, 1 << 20, &data, &size);
+    (void)lc_file_read_all_at(AT_FDCWD, "/dev/null", LC_FILE_READ_NOFOLLOW, 0, &data, &size);
+}
 static void case_lc_file_get_size(void) { enter(); (void)lc_file_get_size("/dev/null"); }
 static void case_lc_file_stat(void) { lc_file_info i; enter(); (void)lc_file_stat("/dev/null", &i); }
 static void case_lc_file_stat_at(void) {
@@ -963,9 +978,10 @@ static void case_lc_log_string(void) { quiet(); enter(); lc_log_string(LC_LOG_IN
 static void case_lc_log_begin(void) { lc_log_entry e; quiet(); enter(); lc_log_begin(&e, LC_LOG_INFO); }
 static void case_lc_log_commit(void) { lc_log_entry e; quiet(); lc_log_begin(&e, LC_LOG_INFO); enter(); lc_log_commit(&e); }
 static void case_lc_log_is_enabled(void) { enter(); (void)lc_log_is_enabled(LC_LOG_INFO); }
-/* A reopen of /dev/null over the /dev/null of quiet(): every call it can
- * make, and nothing changes. */
-static void case_lc_log_reopen(void) { quiet(); enter(); (void)lc_log_reopen("/dev/null"); }
+/* A reopen over the /dev/null of quiet() of /proc/self/comm, a regular
+ * file the process may open to write, which the case never writes: every
+ * call it can make, and nothing changes. */
+static void case_lc_log_reopen(void) { quiet(); enter(); (void)lc_log_reopen("/proc/self/comm"); }
 
 /* lightc/probe.h: the child has no answer kept yet, as the suite never
  * probes, so each probe makes its calls. */
@@ -1491,6 +1507,7 @@ static const index_case cases[] = {
     CASE(lc_writer_put_signed), CASE(lc_writer_put_string), CASE(lc_writer_put_unsigned),
     CASE(lc_reader_create), CASE(lc_reader_destroy), CASE(lc_reader_is_end), CASE(lc_reader_read_byte),
     CASE(lc_reader_read_bytes), CASE(lc_reader_read_line), CASE(lc_file_read_all), CASE(lc_file_write_all),
+    CASE(lc_file_read_all_at),
     CASE(lc_file_get_size), CASE(lc_directory_open), CASE(lc_directory_next), CASE(lc_directory_close),
     CASE(lc_file_stat), CASE(lc_file_stat_at), CASE(lc_file_stat_fd),
     CASE(lc_file_write_all_flags), CASE(lc_file_sync_parent),

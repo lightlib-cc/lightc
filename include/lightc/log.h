@@ -79,18 +79,24 @@ void lc_log_set_output(int32_t fd);
  * Reopen the log at path: open the file and put it in place of the one
  * the log fd refers to, as a daemon does once logrotate has renamed its log.
  *
- * It opens path with O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY,
- * so lines from several threads and processes never mix, and a terminal
- * never becomes the controlling one. A file it makes has mode 0600, less
- * the umask, since a log can hold what not every user of the machine may
- * read; a file that is there keeps its mode, as the one logrotate's create
- * makes does. It then dup3s the new fd over the log fd and closes the new
- * one. The log fd keeps its number and its close-on-exec flag and is never
- * closed, so a thread that logs meanwhile never writes to a closed fd, or
- * to one another open took: each line goes whole to the old file or whole
- * to the new one, as a writev that began before the dup3 holds the old
- * file until it returns. Only the tail of a line that a short write cut
- * short, written after it, can go to the new file.
+ * It opens path with O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, and
+ * O_NONBLOCK, O_NOCTTY and O_CLOEXEC, and takes a regular file only, as
+ * one statx of the new fd tells: so lines from several threads and
+ * processes never mix, a symlink at the end of path is refused rather than
+ * followed, and the open of a FIFO does not wait for a reader. O_NOCTTY is
+ * there as on every open of a path in lightc, though the kernel gives a
+ * write-only open no controlling terminal anyway. It then clears
+ * O_NONBLOCK, so that the file is as one opened without it, and keeps the
+ * other flags. A file it makes has mode 0600, less the umask, since a log
+ * can hold what not every user of the machine may read; a file that is
+ * there keeps its mode, as the one logrotate's create makes does. It then
+ * dup3s the new fd over the log fd and closes the new one. The log fd
+ * keeps its number and its close-on-exec flag and is never closed, so a
+ * thread that logs meanwhile never writes to a closed fd, or to one
+ * another open took: each line goes whole to the old file or whole to the
+ * new one, as a writev that began before the dup3 holds the old file
+ * until it returns. Only the tail of a line that a short write cut short,
+ * written after it, can go to the new file.
  *
  * The log fd is the one lc_log_set_output gave, which stays the caller's,
  * now on the new file, or 2. With the default, 2, stderr itself becomes
@@ -101,12 +107,27 @@ void lc_log_set_output(int32_t fd);
  * lock, allocates nothing and writes no state of the library, so a signal
  * handler, of SIGHUP say, and the child of a raw clone can call it.
  *
- * Returns 0 in .value, or in .error the errno of the open, such as
- * LC_ERR_NOENT, LC_ERR_ACCES or LC_ERR_MFILE, or LC_ERR_INTR when a signal
- * cut short an open that waits, as one of a FIFO that no reader has opened
- * does; or LC_ERR_BADF when the log fd is not open, as after
- * lc_log_set_output(-1). The log then goes on as it was, and no file is
- * left open.
+ * A log that is no regular file at a path of the program's own, as a FIFO
+ * that a collector reads, a terminal, or a file that a symlink names, is
+ * not one to reopen by path: the program opens it itself, as it sees fit,
+ * and gives the fd to lc_log_set_output.
+ *
+ * Returns 0 in .value, or in .error:
+ *   LC_ERR_LOOP   a symlink at the end of path;
+ *   LC_ERR_ISDIR  a directory;
+ *   LC_ERR_NXIO   a FIFO that no reader holds, which the open with
+ *                 O_NONBLOCK refuses at once, or a socket;
+ *   LC_ERR_NODEV  a FIFO that a reader holds, or any other file that is not
+ *                 regular, as a device: the open reaches it before the
+ *                 refusal, so the FIFO's reader sees a writer come and go,
+ *                 and the device's driver an open and a close;
+ *   LC_ERR_BADF   the log fd is not open, as after lc_log_set_output(-1);
+ *   or the errno of the open, such as LC_ERR_NOENT, LC_ERR_ACCES,
+ *   LC_ERR_MFILE, or LC_ERR_AGAIN for a file that another process holds a
+ *   lease on, as fcntl(2) has it; of the statx that checks the file, or
+ *   LC_ERR_NODATA when it gives no type; or of the fcntl that clears
+ *   O_NONBLOCK.
+ * The log then goes on in the file it had, and no file is left open.
  */
 [[nodiscard]] lc_result lc_log_reopen(const char *path);
 

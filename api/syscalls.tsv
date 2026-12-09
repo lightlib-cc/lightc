@@ -136,6 +136,17 @@ lc_file_read_all	munmap	x86_64 aarch64
 lc_file_read_all	openat	x86_64 aarch64
 lc_file_read_all	read	x86_64 aarch64
 lc_file_read_all	write	x86_64 aarch64
+lc_file_read_all_at	close	x86_64 aarch64
+lc_file_read_all_at	exit_group	x86_64 aarch64
+lc_file_read_all_at	futex	x86_64 aarch64
+lc_file_read_all_at	madvise	x86_64 aarch64
+lc_file_read_all_at	mmap	x86_64 aarch64
+lc_file_read_all_at	munmap	x86_64 aarch64
+lc_file_read_all_at	openat	x86_64 aarch64
+lc_file_read_all_at	openat2	x86_64 aarch64
+lc_file_read_all_at	read	x86_64 aarch64
+lc_file_read_all_at	statx	x86_64 aarch64
+lc_file_read_all_at	write	x86_64 aarch64
 lc_file_remove_durable	close	x86_64 aarch64
 lc_file_remove_durable	fsync	x86_64 aarch64
 lc_file_remove_durable	openat	x86_64 aarch64
@@ -357,6 +368,7 @@ lc_library_open	mprotect	x86_64 aarch64
 lc_library_open	munmap	x86_64 aarch64
 lc_library_open	openat	x86_64 aarch64
 lc_library_open	read	x86_64 aarch64
+lc_library_open	statx	x86_64 aarch64
 lc_library_open	write	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	clone	x86_64 aarch64
 lc_lifecycle_enable_shutdown_signals	exit	x86_64 aarch64
@@ -408,6 +420,7 @@ lc_log_reopen	close	x86_64 aarch64
 lc_log_reopen	dup3	x86_64 aarch64
 lc_log_reopen	fcntl	x86_64 aarch64
 lc_log_reopen	openat	x86_64 aarch64
+lc_log_reopen	statx	x86_64 aarch64
 lc_log_string	clock_gettime	x86_64 aarch64
 lc_log_string	gettid	x86_64 aarch64
 lc_log_string	write	x86_64 aarch64

@@ -133,6 +133,7 @@ lightc/io.h: [[nodiscard]] lc_result lc_file_is_directory(const char *path);
 lightc/io.h: [[nodiscard]] lc_result lc_file_map(const char *path, int32_t flags, lc_file_mapping *map);
 lightc/io.h: typedef struct { ... } lc_file_mapping;
 lightc/io.h: [[nodiscard]] lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_size);
+lightc/io.h: [[nodiscard]] lc_result lc_file_read_all_at(int32_t dirfd, const char *path, int32_t flags, size_t max_size, uint8_t **out_data, size_t *out_size);
 lightc/io.h: [[nodiscard]] lc_result lc_file_remove_durable(const char *path);
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat(const char *path, lc_file_info *info);
 lightc/io.h: [[nodiscard]] lc_result lc_file_stat_at(int32_t dirfd, const char *path, int32_t flags, lc_file_info *info);

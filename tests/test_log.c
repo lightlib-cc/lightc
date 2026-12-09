@@ -514,6 +514,8 @@ static void test_log_json_escapes_as_json(void) {
 #define REOPEN_LOG  REOPEN_DIR "/log"
 #define REOPEN_OTHER REOPEN_DIR "/other"
 #define REOPEN_FIFO REOPEN_DIR "/fifo"
+#define REOPEN_LINK REOPEN_DIR "/link"
+#define REOPEN_DANGLING REOPEN_DIR "/dangling"
 
 /* Up to 101 files: the log and the 100 names a rotation gave it. */
 #define REOPEN_ROUNDS 100
@@ -529,6 +531,9 @@ static void reopen_clean(void) {
     (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_LOG, 0);
     (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_OTHER, 0);
     (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_FIFO, 0);
+    (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_LINK, 0);
+    (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_DANGLING, 0);
+    (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_DIR "/made", 0);
     for (int r = 1; r <= REOPEN_ROUNDS; r++)
         (void)lc_kernel_unlinkat(AT_FDCWD, rotated_name(name, sizeof(name), r), 0);
     (void)lc_kernel_unlinkat(AT_FDCWD, REOPEN_DIR "/missing", AT_REMOVEDIR);
@@ -711,40 +716,67 @@ static void test_log_reopen_in_a_signal_handler(void) {
     reopen_clean();
 }
 
-static atomic_int interrupted_open_done;
-static int32_t    interrupted_tid;
-static void ignore_signal(int signo) { (void)signo; }
-
-/* Sends SIGUSR1 to the thread of interrupted_tid every 10 ms until its
- * reopen has returned, so that one comes while the open waits, however
- * late the thread gets to it. */
-static int32_t interrupt_until_done(void *arg) {
-    (void)arg;
-    while (!atomic_load(&interrupted_open_done)) {
-        (void)lc_syscall3(SYS_tgkill, lc_kernel_get_process_id(), interrupted_tid, LC_SIGUSR1);
-        lc_time_sleep_milliseconds(10);
-    }
-    return 0;
-}
-
-/* A signal that cuts the open short, as of a FIFO no reader has opened,
- * gives LC_ERR_INTR, and the log goes on in its file. */
-static void test_log_reopen_interrupted_open(void) {
+/* What a reopen refuses, at once and before the log fd is touched: a
+ * symlink at the end of the path, LC_ERR_LOOP, whether its target is there
+ * or not; a FIFO that no reader holds, LC_ERR_NXIO, where an open without
+ * O_NONBLOCK waits for one; a FIFO that a reader holds, LC_ERR_NODEV, and
+ * the reader finds no byte; and a device, LC_ERR_NODEV. The log goes on
+ * in its file, the symlinks' targets are as they were, and no fd is left
+ * open. */
+static void test_log_reopen_refuses_what_is_not_regular(void) {
     int32_t fd = reopen_start();
     TEST_REQUIRE(fd >= 0);
+    lc_sysret other = lc_kernel_open_file(REOPEN_OTHER, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    TEST_REQUIRE(other >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_write_all((int32_t)other, "kept\n", 5), (lc_sysret)5);
+    lc_kernel_close_file((int32_t)other);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("other", AT_FDCWD, REOPEN_LINK), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("made", AT_FDCWD, REOPEN_DANGLING), 0);
     TEST_REQUIRE_EQ(lc_kernel_mknodat(AT_FDCWD, REOPEN_FIFO, S_IFIFO | 0600, 0), 0);
-    TEST_REQUIRE_OK(lc_signal_handle(LC_SIGUSR1, ignore_signal));
-    interrupted_tid = lc_kernel_get_thread_id();
-    atomic_store(&interrupted_open_done, 0);
-    lc_thread interrupter;
-    TEST_REQUIRE_OK(lc_thread_create(&interrupter, interrupt_until_done, NULL));
+    bool before[FD_PROBE], after[FD_PROBE];
+    open_fds(before);
 
-    lc_result r = lc_log_reopen(REOPEN_FIFO);
-    atomic_store(&interrupted_open_done, 1);
-    lc_thread_join(&interrupter);
-    TEST_ASSERT_EQ(r.error, LC_ERR_INTR);
+    TEST_ASSERT_EQ(lc_log_reopen(REOPEN_LINK).error, LC_ERR_LOOP);
+    TEST_ASSERT_EQ(lc_log_reopen(REOPEN_DANGLING).error, LC_ERR_LOOP);
+    TEST_ASSERT_EQ(lc_file_exists(REOPEN_DIR "/made").value, (int64_t)0);
+    TEST_ASSERT_EQ(lc_log_reopen(REOPEN_FIFO).error, LC_ERR_NXIO);
+    lc_sysret reader = lc_kernel_open_file(REOPEN_FIFO, O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    TEST_REQUIRE(reader >= 0);
+    TEST_ASSERT_EQ(lc_log_reopen(REOPEN_FIFO).error, LC_ERR_NODEV);
     lc_log(LC_LOG_INFO, "still here");
+    char byte = 0;
+    TEST_ASSERT_EQ(lc_kernel_read_bytes((int32_t)reader, &byte, 1), 0);   /* no byte, no writer left */
+    lc_kernel_close_file((int32_t)reader);
+    TEST_ASSERT_EQ(lc_log_reopen("/dev/null").error, LC_ERR_NODEV);
+
     TEST_ASSERT(file_is_log_line(REOPEN_LOG, "still here"));
+    uint8_t *data = NULL;
+    size_t size = 0;
+    TEST_ASSERT_OK(lc_file_read_all(REOPEN_OTHER, &data, &size));
+    TEST_ASSERT(size == 5 && lc_bytes_compare(data, "kept\n", 5) == 0);
+    lc_heap_free(data);
+    TEST_ASSERT_EQ(inode_of_fd(fd), inode_of(REOPEN_LOG));
+    open_fds(after);
+    TEST_ASSERT(same_fds(before, after));
+
+    lc_log_set_output(2);
+    lc_kernel_close_file(fd);
+    reopen_clean();
+}
+
+/* The reopened file is as one opened without O_NONBLOCK, which the open
+ * added: the log fd's status flags are O_WRONLY and O_APPEND, as the open
+ * asked, with no O_NONBLOCK. */
+static void test_log_reopen_leaves_the_file_blocking(void) {
+    int32_t fd = reopen_start();
+    TEST_REQUIRE(fd >= 0);
+    TEST_ASSERT_OK(lc_log_reopen(REOPEN_OTHER));
+    lc_sysret status = lc_kernel_fcntl(fd, F_GETFL, 0);
+    TEST_ASSERT(status >= 0);
+    TEST_ASSERT_EQ(status & O_NONBLOCK, 0);
+    TEST_ASSERT_EQ(status & O_APPEND, O_APPEND);
+    TEST_ASSERT_EQ(status & 3, O_WRONLY);   /* the access mode */
+    TEST_ASSERT_EQ(inode_of_fd(fd), inode_of(REOPEN_OTHER));
 
     lc_log_set_output(2);
     lc_kernel_close_file(fd);
@@ -1005,7 +1037,8 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_log_reopen_of_stderr_replaces_stderr);
     TEST_RUN(test_log_reopen_failure_keeps_the_log);
     TEST_RUN(test_log_reopen_in_a_signal_handler);
-    TEST_RUN(test_log_reopen_interrupted_open);
+    TEST_RUN(test_log_reopen_refuses_what_is_not_regular);
+    TEST_RUN(test_log_reopen_leaves_the_file_blocking);
     TEST_RUN(test_log_reopen_while_four_threads_log);
     TEST_RUN(test_log_reopen_from_two_threads_at_once);
 

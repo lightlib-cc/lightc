@@ -56,6 +56,8 @@ int main(int argc, char **argv, char **envp) {
 
 `main` takes `(int argc, char **argv, char **envp)`, and its return value is the exit status. Returning from `main` ends the whole process, every thread with it.
 
+`lc_file_read_all` reads whatever its path names, as a command-line tool should: a FIFO, `/dev/stdin` or `<(cmd)` too, and `/dev/zero` until memory runs out. A file in a tree that someone else can write, as a container's root, an upload directory or a plugin directory, is read with `lc_file_read_all_at` instead, which reads a regular file only, up to the bound it is given, and with `LC_FILE_READ_IN_ROOT` only inside that root.
+
 ## Errors
 
 There is no `errno`. A function reports an error in its result, in one of two ways:
@@ -92,7 +94,7 @@ What replaces the libc you know:
 | `strlen`, `strcmp`, `strstr` | `lc_string_length`, `lc_string_compare`, `lc_string_equal`, `lc_string_find_substring` (`<lightc/string.h>`), which take lengths |
 | `<ctype.h>`: `isspace`, `isdigit` and the rest | none: write the test; `isspace`'s spaces are `' '` and the bytes from `'\t'` to `'\r'` |
 | `memcpy`, `memset`, `memmove`, `memcmp` | `lc_bytes_copy`, `lc_bytes_fill`, `lc_bytes_move`, `lc_bytes_compare` (`<lightc/string.h>`). No header declares `memcpy` and its kin, so code cannot call them by name; `__builtin_memcpy` works, and the calls the compiler makes itself link to lightc's |
-| `fopen` and `fread` of a whole file | `lc_file_read_all`, `lc_file_map` (`<lightc/io.h>`) |
+| `fopen` and `fread` of a whole file | `lc_file_read_all`; `lc_file_read_all_at`, bounded and of a regular file only, for a tree someone else can write; `lc_file_map` (`<lightc/io.h>`) |
 | buffered `FILE` reads and writes | `lc_reader_create`, `lc_reader_read_line`; `lc_writer_create`, `lc_writer_put_line`, `lc_writer_flush` |
 | `open`, `read`, `write`, `close` | `lc_kernel_open_file`, `lc_kernel_read_bytes`, `lc_kernel_write_bytes`, `lc_kernel_close_file` (`<lightc/syscall.h>`) |
 | `opendir`, `nftw`, `mkdir -p` | `lc_directory_open`, `lc_directory_next`, `lc_directory_walk`, `lc_directory_create_all` |

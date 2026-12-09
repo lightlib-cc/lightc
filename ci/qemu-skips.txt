@@ -46,15 +46,15 @@ test_index      25
 test_probe      6
 
 # qemu-user 8.2, which this job runs, has no openat2 and answers it with
-# ENOSYS, so test_openat's seven tests that need openat2 skip, and its test
+# ENOSYS, so test_openat's ten tests that need openat2 skip, and its test
 # of lc_openat_in without openat2 runs against qemu's own ENOSYS, with no
 # filter. Its test of a filter's EPERM skips, as qemu-user runs no seccomp
 # filter, and so does its test of bind and tmpfs mounts in a user
 # namespace, as unshare(CLONE_NEWUSER) fails in qemu-user's threaded
-# process: 9. A later qemu-user, as 11.1, passes openat2 to the host, and
+# process: 12. A later qemu-user, as 11.1, passes openat2 to the host, and
 # there 3 skip: the ENOSYS test then has no ENOSYS to meet, and the two
 # others.
-test_openat     9
+test_openat     12
 
 # test_random stands in for a sandbox that refuses getrandom with a seccomp
 # filter, which answers it with EPERM, ENOSYS or errno 0, so its three tests
@@ -182,6 +182,14 @@ regress/lio-2                    6
 # faultinject mode, which this job does not build.
 regress/xm-destroy-inflight-unmap 3
 regress/LIO-shutdown-leak        2
+
+# SEC-fs-1's one test, of a plain write in a root at a FIFO, needs
+# openat2, which qemu-user 8.2 answers with ENOSYS, so it skips: one, the
+# whole program, which the qemu job's LIGHTC_TEST_ALLOW_SKIP names for it.
+# Every test of that fix needs openat2, as a write in a root without it
+# fails closed. A later qemu-user, as 11.1, passes openat2 to the host,
+# and there it runs.
+regress/SEC-fs-1                 1
 
 # qemu-user 8.2 hangs the child of a fork made while another thread was
 # starting one, at the child's first thread start, and HEAP-fork-locks

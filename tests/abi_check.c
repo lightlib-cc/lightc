@@ -585,6 +585,9 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     /* <lightc/io.h>: lc_file_map's flags, which lightc turns into an       \
      * madvise and an mmap flag */                                          \
     X(LC_FILE_MAP_WILLNEED) X(LC_FILE_MAP_POPULATE)                         \
+    /* <lightc/io.h>: lc_file_read_all_at's flags, which lightc turns into  \
+     * an open flag and openat2's resolve flags */                          \
+    X(LC_FILE_READ_NOFOLLOW) X(LC_FILE_READ_IN_ROOT)                        \
     /* <lightc/syscall.h>: an eBPF instruction's registers byte, which the  \
      * kernel declares as two bit-fields (abi_check checks the byte, and    \
      * test_bpf the nibbles) */                                             \
@@ -637,6 +640,7 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_DIGEST) X(LC_HAS_PARSE_FLOAT) X(LC_HAS_INFLATE)                \
     /* <lightc/version.h>: 0.2.2's feature macros */                        \
     X(LC_HAS_COROUTINE_CONTEXT)                                             \
+    X(LC_HAS_FILE_READ_ALL_AT)                                              \
     /* <lightc/digest.h>: the sizes of a SHA-256 digest, in bytes and in    \
      * hex digits */                                                        \
     X(LC_SHA256_BYTES) X(LC_SHA256_HEX)                                     \

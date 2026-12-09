@@ -4,6 +4,7 @@
 #include <lightc/string.h>
 #include <lightc/memory.h>   /* lc_runtime_page_size */
 #include "kernel.h"          /* Elf64_*, and the ELF constants PT_*, DT_*, R_* ... */
+#include "io_internal.h"     /* lc_io_open_regular */
 
 /* ========================================================================
  * Library struct
@@ -640,10 +641,15 @@ static bool embeds_lightc(lc_library *lib) {
  * ======================================================================== */
 
 lc_result_ptr lc_library_open(const char *path) {
-    /* --- Step 1: Open the file. Its errors are the kernel's: ENOENT,
-     * EACCES, ENOTDIR and the rest; a directory opens, and its read below
-     * fails with EISDIR. --- */
-    lc_sysret fd_ret = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    /* --- Step 1: Open the file, a regular one: the open's errors are the
+     * kernel's, ENOENT, EACCES, ENOTDIR and the rest; a directory gives
+     * EISDIR, and any other file that is not regular, as a FIFO or a
+     * device, ENODEV, from the statx of what the open found, before a
+     * byte is read. The open adds O_NONBLOCK, so that it does not wait
+     * for a FIFO's writer, and O_NOCTTY and O_CLOEXEC; the fd is closed
+     * before this returns, so its O_NONBLOCK, which reads of a regular
+     * file do not heed, need not be cleared. --- */
+    lc_sysret fd_ret = lc_io_open_regular(AT_FDCWD, path, O_RDONLY, 0, NULL);
     if (fd_ret < 0) {
         return lc_err_ptr((int32_t)-fd_ret);
     }

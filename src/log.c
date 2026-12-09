@@ -3,6 +3,7 @@
 #include <lightc/string.h>
 #include <lightc/format.h>
 #include "kernel.h"          /* struct iovec */
+#include "io_internal.h"     /* lc_io_open_regular */
 
 /* Global state */
 static lc_log_level  log_min_level = LC_LOG_DEBUG;
@@ -61,10 +62,26 @@ lc_result lc_log_reopen(const char *path) {
     if (fd_flags < 0) return lc_result_from_sysret(fd_flags);
     int32_t keep = (fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
 
-    lc_sysret opened = lc_kernel_open_file(path,
-        O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY, 0600);
+    /* A regular file, or the open's error, or the refusal of what it
+     * found, before the log fd is touched: with O_NOFOLLOW, a symlink at
+     * the end of path is refused, and the open adds O_NONBLOCK, so that a
+     * FIFO no reader holds is refused at once rather than waited for, and
+     * O_NOCTTY and O_CLOEXEC. */
+    lc_sysret opened = lc_io_open_regular(AT_FDCWD, path,
+        O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600, NULL);
     if (opened < 0) return lc_result_from_sysret(opened);
     int32_t new_fd = (int32_t)opened;
+
+    /* The file is the log's from here on, so it is left as one opened
+     * without O_NONBLOCK: a status flag of the open file, which dup3
+     * shares with the log fd. The other flags, O_APPEND among them, are
+     * kept. */
+    lc_sysret status = lc_kernel_fcntl(new_fd, F_GETFL, 0);
+    if (status >= 0) status = lc_kernel_fcntl(new_fd, F_SETFL, (uint64_t)(status & ~(lc_sysret)O_NONBLOCK));
+    if (status < 0) {
+        (void)lc_kernel_close_file(new_fd);
+        return lc_result_from_sysret(status);
+    }
 
     if (new_fd == fd) {
         /* The log fd was closed after the check and the open took its

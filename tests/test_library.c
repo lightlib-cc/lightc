@@ -115,6 +115,43 @@ static void test_library_open_nonexistent(void) {
     TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
 }
 
+/* ===== test_library_open_refuses_what_is_not_regular ===== */
+
+/* The loader takes a regular file only, and refuses anything else before
+ * it reads a byte: a directory gives LC_ERR_ISDIR, and a FIFO, which a
+ * writer holds with the start of an ELF header in it, and a device,
+ * LC_ERR_NODEV. The FIFO keeps every byte, and no fd is left open. A FIFO
+ * that no writer holds is SEC-loader-3's, as its open would wait without
+ * O_NONBLOCK. */
+static char fifo_path[4096];
+
+static int32_t fds_open(void) {
+    int32_t count = 0;
+    for (int32_t fd = 0; fd < 256; fd++)
+        if (lc_kernel_fcntl(fd, F_GETFD, 0) >= 0) count++;
+    return count;
+}
+
+static void test_library_open_refuses_what_is_not_regular(void) {
+    (void)lc_kernel_unlinkat(AT_FDCWD, fifo_path, 0);
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(AT_FDCWD, fifo_path, S_IFIFO | 0600, 0), 0);
+    lc_sysret held = lc_kernel_open_file(fifo_path, O_RDWR | O_NONBLOCK | O_CLOEXEC, 0);
+    TEST_REQUIRE(held >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_write_all((int32_t)held, "\177ELF", 4), (lc_sysret)4);
+    int32_t fds = fds_open();
+
+    TEST_ASSERT_EQ(lc_library_open("/").error, LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(lc_library_open(fifo_path).error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(lc_library_open("/dev/null").error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(lc_library_open("/dev/zero").error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(fds_open(), fds);
+
+    char back[16];
+    TEST_ASSERT_EQ(lc_kernel_read_bytes((int32_t)held, back, sizeof back), (lc_sysret)4);
+    lc_kernel_close_file((int32_t)held);
+    TEST_ASSERT_EQ(lc_kernel_unlinkat(AT_FDCWD, fifo_path, 0), 0);
+}
+
 /* ===== test_library_versioned_refused ===== */
 
 /* A plugin with symbol versions, foo@V1 and foo@@V2: a lookup by name
@@ -461,11 +498,13 @@ int main(int argc, char **argv, char **envp) {
     path_beside_suite(relro_plugin_path, sizeof relro_plugin_path, argv0, "plugins/page64k.so");
     path_beside_suite(versioned_plugin_path, sizeof versioned_plugin_path, argv0, "plugins/versioned.so");
     path_beside_suite(ssp_plugin_path, sizeof ssp_plugin_path, argv0, "plugins/ssp.so");
+    path_beside_suite(fifo_path, sizeof fifo_path, argv0, "test_library.fifo");
 
     TEST_RUN(test_library_open_close);
     TEST_RUN(test_library_find_symbol);
     TEST_RUN(test_library_missing_symbol);
     TEST_RUN(test_library_open_nonexistent);
+    TEST_RUN(test_library_open_refuses_what_is_not_regular);
     TEST_RUN(test_library_versioned_refused);
     TEST_RUN(test_library_relro_read_only);
     TEST_RUN(test_library_ssp_plugin_loads_and_runs);
