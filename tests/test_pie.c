@@ -18,8 +18,9 @@
  * only, so nothing there is mapped or protected.
  *
  * The others check the suite itself, which configure links as the build's
- * programs are, a static PIE in a build configured with --pie
- * (TEST_PIE_EXPECTED), or a static executable: the program's ELF header,
+ * programs are, a static PIE in every mode but tiny unless configure was
+ * given --no-pie, and in tiny with --pie (TEST_PIE_EXPECTED), or a static
+ * executable: the program's ELF header,
  * entry point and dynamic section, that a const table of function
  * pointers and the pointers of .data hold the addresses of this run, and
  * that two runs of the suite load at different bases, or at the same

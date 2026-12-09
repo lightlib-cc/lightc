@@ -18,10 +18,10 @@ cc -std=c23 -O2 $(pkg-config --cflags lightc) -c prog.c -o prog.o
 cc prog.o $(pkg-config --libs lightc) -o prog
 ```
 
-- Link with the compiler driver and the `--libs` flags as they are: they pass `-static -nostdlib -nostartfiles`, lightc's linker script and `--gc-sections`, so the binary keeps only what it reaches. Add no `-lc`, `-lm`, `-lpthread` or startup objects: lightc is all of them.
-- In this release `--libs` gives `libs_nopie`: a static executable at a fixed address, which `readelf -h prog` shows as `EXEC`. A static PIE, which the kernel loads at a random address (`DYN`), links with `$(pkg-config --variable=libs_pie lightc)` in place of `--libs`, from code compiled with `$(pkg-config --variable=cflags_pie lightc)`, which is `-fPIE`, added to `--cflags`, not in place of them. `libs_nopie` names a static executable whatever the default.
+- Link with the compiler driver and the `--libs` flags as they are: they pass `-static-pie -nostdlib -nostartfiles`, the entry `_start_pie`, lightc's linker script and `--gc-sections`, so the binary keeps only what it reaches. Add no `-lc`, `-lm`, `-lpthread` or startup objects: lightc is all of them.
+- In this release `--libs` gives `libs_pie`: a static PIE, the default kind of program, which the kernel loads at a random address in each run, and which `readelf -h prog` shows as `DYN`, with no interpreter. Its code must be PIE code, which most distributions' GCC and clang make by default. With a compiler that does not, add `$(pkg-config --variable=cflags_pie lightc)`, which is `-fPIE`, to `--cflags`, not in place of them: without it the link fails on x86_64, asking for `-fPIE`. A program that must be a static executable at a fixed address, which `readelf -h` shows as `EXEC`, links with `$(pkg-config --variable=libs_nopie lightc)` in place of `--libs`.
 - The headers and the library must be of the same release. An object compiled with another minor version's headers fails to link, naming the ABI tag: rebuild it.
-- Debug builds work as usual: `-O0 -g`, gdb, strace and core dumps all see an ordinary static binary.
+- Debug builds work as usual: `-O0 -g`, gdb, strace and core dumps all see an ordinary static binary, a static PIE at the base the kernel loaded it at.
 
 ## A first program
 

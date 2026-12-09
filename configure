@@ -15,13 +15,14 @@
 #   ./configure clean        — remove build artifacts
 #
 # A mode may be given --pie or --no-pie, before or after it, as in
-# ./configure release --pie: --pie links every program as a static PIE
+# ./configure release --no-pie: --pie links every program as a static PIE
 # (-static-pie, with lightc-pie.ld or lightc-tiny-pie.ld), which the
 # kernel loads at a random base and which relocates itself at its entry,
 # _start_pie (src/reloc.c), and --no-pie as a static executable at a
 # fixed address (-static -no-pie, with lightc.ld or lightc-tiny.ld).
-# Without either, PIE_DEFAULT below decides: no PIE in 0.2.1, a PIE in
-# every mode but tiny from the release after.
+# Without either, PIE_DEFAULT and TINY_PIE_DEFAULT below decide: from
+# 0.2.2 every mode but tiny links static PIEs, and tiny static
+# executables.
 #
 # Then, in the tree root:
 #   ninja                    — build the library and the examples
@@ -177,9 +178,12 @@ case "$MODE" in
     # program stops at the check with SIGILL or SIGTRAP. Not stripped and
     # with -g, so addr2line maps the trap's address to its source line, and
     # without NDEBUG, so lightc's safety checks stay on as in debug. Links
-    # use lightc.ld, as in debug and release. The installed lightc.pc is the
-    # same in every mode: a program that links this liblightc.a needs no
-    # sanitizer flags, and its own code is checked only if it adds them.
+    # use lightc-pie.ld, or lightc.ld with --no-pie, as in debug and
+    # release: in a static PIE a trap's address is the base the kernel
+    # chose plus its address in the file, and ci/crash-report.sh subtracts
+    # the base. The installed lightc.pc is the same in every mode: a
+    # program that links this liblightc.a needs no sanitizer flags, and its
+    # own code is checked only if it adds them.
     ubsan)
         MODE_CFLAGS="$CSTD -O1 -g -Wall -Wextra -Wpedantic -fsanitize=undefined -fsanitize-trap=all"
         MODE_LDFLAGS="-static -no-pie"
@@ -240,11 +244,18 @@ esac
 # for tiny. This is the one place the default is set. lightc.pc's Libs,
 # which ninja install writes the same in every mode, follow PIE_DEFAULT:
 # its libs_pie and libs_nopie give each kind, whichever is the default.
-# A static PIE is opt-in in 0.2.1, and PIE_DEFAULT becomes yes in the
-# release after, so that a program that builds against lightc's Libs has
-# a release to try libs_pie before they become its Libs. TINY_PIE_DEFAULT
-# stays no.
-PIE_DEFAULT=no
+# From 0.2.2 debug, release, ubsan and faultinject link static PIEs, so a
+# program's code and data are at another address in each run, and
+# lightc.pc's Libs are libs_pie. 0.2.1 made a static PIE opt-in, so that a
+# program built against lightc's Libs had a release to try libs_pie before
+# they became its Libs; libs_nopie, or --no-pie here, still links a static
+# executable. Tiny links static executables: it is the mode of the
+# smallest program, whose hello ci/size-ceiling.sh holds to 2 KB, and a
+# static PIE adds to every program its dynamic section and tables, a
+# fourth segment and _start_pie's relocation, which a program built to be
+# small does without. ./configure tiny --pie still links tiny PIEs, with
+# lightc-tiny-pie.ld.
+PIE_DEFAULT=yes
 TINY_PIE_DEFAULT=no
 # The hosted lane links its fuzz targets against glibc, with clang's
 # runtimes, never with lightc's startup or linker scripts: --pie means
@@ -539,7 +550,11 @@ if [ -n "$PIE_RELR_FLAGS" ]; then
 build \$builddir/test_pie_relr: link \$builddir/test_pie_relr.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check
   ldflags = \$ldflags $PIE_RELR_FLAGS"
 fi
-# lightc.pc's Libs: ${libs_pie} or ${libs_nopie}, after PIE_DEFAULT.
+# lightc.pc's Libs: ${libs_pie} where PIE_DEFAULT is yes, as from 0.2.2,
+# or ${libs_nopie}. ninja install writes one lightc.pc for every mode and
+# every program, so neither --pie, --no-pie nor TINY_PIE_DEFAULT changes
+# them: a program that must be a static executable, as one built to be
+# tiny, links with libs_nopie.
 if [ "$PIE_DEFAULT" = yes ]; then
     PC_LIBS_KIND=pie
 else
@@ -1381,9 +1396,11 @@ build \$builddir/test_stack_protector.o: cc_test tests/test_stack_protector.c
 build \$builddir/test_stack_protector: link \$builddir/test_stack_protector.o \$builddir/liblightc.a | \$ldscript
 # test_pie checks a static PIE's relocation of itself (src/reloc.c) on
 # programs made up in memory, and that the suite, linked as the build's
-# programs are, is a static PIE where configure was given --pie, and holds
-# the addresses of its run. test_pie_relr is the same suite linked with -z
-# pack-relative-relocs, where CC's linker packs them in a PIE build.
+# programs are, is what they are, a static PIE (TEST_PIE_EXPECTED=1) in
+# every mode but tiny unless configure was given --no-pie, or a static
+# executable, and holds the addresses of its run. test_pie_relr is the
+# same suite linked with -z pack-relative-relocs, where CC's linker packs
+# them in a PIE build.
 build \$builddir/test_pie.o: cc_test tests/test_pie.c
   cflags = \$cflags -DTEST_PIE_EXPECTED=${PIE_EXPECTED}
 build \$builddir/test_pie: link \$builddir/test_pie.o \$builddir/liblightc.a | \$ldscript \$builddir/reloc.check

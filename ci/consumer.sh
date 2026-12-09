@@ -5,17 +5,23 @@
 # the way an outside project would, with only the flags from the installed
 # lightc.pc:
 #
-#   - examples/hello.c, built in one step and with separate compile and link
-#     steps, must be a static EXEC with no INTERP, or a static PIE (DYN)
-#     where the Libs pass -static-pie, must pass ci/elfcheck.sh
-#     (GNU_STACK RW, no PT_TLS, no RWX header, text and data on pages of
-#     their own), and must run and exit 0;
+#   - the Libs must be lightc.pc's libs_pie, the default kind of program
+#     from 0.2.2: examples/hello.c, compiled with the Cflags and cflags_pie
+#     and linked with the Libs, in one step and in separate compile and
+#     link steps, and where the compiler makes PIE code by default with the
+#     Cflags alone, must be a static PIE, a DYN with the DF_1_PIE flag and
+#     no INTERP that enters at _start_pie, and linked with libs_nopie a
+#     static EXEC with no INTERP; each must pass ci/elfcheck.sh (GNU_STACK
+#     RW, no PT_TLS, no RWX header, text and data on pages of their own),
+#     and must run and exit 0;
 #   - a program with a thread_local variable must compile, then fail to link
 #     with the linker script's "lightc: thread_local" message, as must one
-#     with a constructor or a destructor, with the script's message for it;
+#     with a constructor or a destructor, with the script's message for it,
+#     with the Libs and with libs_nopie;
 #   - the ABI guard of <lightc/version.h> and the installed <lightc/config.h>:
 #     hello must fail to link against a liblightc.a whose ABI tag is another
-#     minor version's, naming the tag it lacks; tests/regress/ARENA-abi-lcstats.c,
+#     minor version's, naming the tag it lacks, with the Libs and with
+#     libs_nopie; tests/regress/ARENA-abi-lcstats.c,
 #     which flips NDEBUG, must build and pass; a -DLC_STATS other than the
 #     library's must stop at config.h's #error; and a -fPIC plugin compiled
 #     with the installed headers must load and run, as must one compiled
@@ -61,20 +67,24 @@
 #     uses lc_atexit, lc_lifecycle_shutdown_fd and lc_exit_by_signal but
 #     no thread links no thread.o; it must run its exit handler and end by
 #     the SIGTERM it reads from its fd.
-#   - --gc-sections, which Libs pass: hello's link map must hold no
-#     heap.o, thread.o or memory.o of liblightc.a, and hello keep nothing
-#     of thread_asm.o, as _start reaches the heap's and the startup data's
-#     setup through weak references. Its main has an array, which the
+#   - --gc-sections, which Libs and libs_nopie pass: hello's link map must
+#     hold no heap.o, thread.o or memory.o of liblightc.a, and hello keep
+#     nothing of thread_asm.o, as _start reaches the heap's and the startup
+#     data's setup through weak references. Its main has an array, which the
 #     stack protector instruments: built with -fno-stack-protector it must
 #     link no tcb.o either, and run under a seccomp filter that kills it on
-#     any system call but execve, write and exit_group; built with
-#     -fstack-protector-strong, and with the Cflags where the compiler
-#     defaults to it, it must link tcb.o, for __stack_chk_fail, and run
-#     under that filter with, on x86_64, the arch_prctl(ARCH_SET_FS) of
-#     tcb.o's hook added, and no other call, and on x86_64 be killed
-#     under the filter without it. hello must
-#     keep its .lightc_abi, and fail to link against the other minor
-#     version's liblightc.a with lightc-tiny.ld too; a program with a
+#     any system call but execve, write and exit_group, and, as the static
+#     PIE that the Libs link, the mprotect(PROT_READ) of its RELRO, without
+#     which it must be killed; built with -fstack-protector-strong, and with
+#     the Cflags where the compiler defaults to it, it must link tcb.o, for
+#     __stack_chk_fail, and run under that filter with, on x86_64, the
+#     arch_prctl(ARCH_SET_FS) of tcb.o's hook added, and no other call, and
+#     on x86_64 be killed under the filter without it; and the same linked
+#     with libs_nopie, a static executable, which makes no mprotect. hello
+#     must keep its .lightc_abi, and linked with libs_nopie and
+#     ldscript_tiny in place of lightc.ld, as docs/index.html's tiny
+#     example swaps it in, be a static EXEC that runs and fail to link
+#     against the other minor version's liblightc.a; a program with a
 #     thread_local variable that nothing refers to must still fail to link
 #     with the linker script's message; one that reaches each function of
 #     the library's assembly objects must define each and run;
@@ -97,26 +107,24 @@
 #     header it reaches must be the compiler's or the install's; and a call
 #     of _mm_malloc or _mm_free must fail to compile, in either order, with
 #     the messages of lightc's mm_malloc.h.
-#   - a static PIE: the Libs must be lightc.pc's libs_pie or libs_nopie,
-#     and libs_pie must pass -static-pie and -e _start_pie; hello built
-#     with Cflags, cflags_pie and libs_pie, and with ldscript_tiny_pie in
-#     place of ldscript_pie, must be a DYN with the DF_1_PIE flag, no
+#   - a static PIE: libs_pie must pass -static-pie and -e _start_pie; hello
+#     built with Cflags, cflags_pie and libs_pie, and with ldscript_tiny_pie
+#     in place of ldscript_pie, must be a DYN with the DF_1_PIE flag, no
 #     INTERP, no text relocation and no relocation but R_*_RELATIVE, which
 #     _start_pie applies, enter at _start_pie, keep its build ID in the
 #     first page, pass ci/elfcheck.sh and run; with either PIE script it
 #     must keep its .lightc_abi and fail to link against another minor
-#     version's library, and thread_local, a constructor or a destructor
-#     must fail the link with the script's message; a program with a table
-#     of function pointers must hold its run's addresses, also linked
-#     with libs_pie and a script of its own that enters at _start; a
-#     static PIE linked with lightc.ld or lightc-tiny.ld, or against a
-#     liblightc.a with no start_pie.o, must fail to link with the script's
-#     message, and a static executable that enters at _start_pie must fail
-#     to link, naming _DYNAMIC; two runs of hello must load at different
-#     bases, which a tracer reads from each run's auxiliary vector; and
-#     under the seccomp filter of execve, write and exit_group, the program
-#     with pointers must still exit 0, as its relocation makes no system
-#     call.
+#     version's library; a program with a table of function pointers must
+#     hold its run's addresses, also linked with libs_pie and a script of
+#     its own that enters at _start; a static PIE linked with lightc.ld or
+#     lightc-tiny.ld, or against a liblightc.a with no start_pie.o, must
+#     fail to link with the script's message, and a static executable that
+#     enters at _start_pie must fail to link, naming _DYNAMIC; two runs of
+#     hello must load at different bases, which a tracer reads from each
+#     run's auxiliary vector; and the program with pointers, which has
+#     relocations to apply, must exit 0 under the seccomp filter of
+#     execve, write, exit_group and mprotect(PROT_READ), and be killed
+#     under the filter without that mprotect.
 #
 # Usage, from a configured tree (the built programs are run, so CC must
 # target this machine; it defaults to gcc):
@@ -188,18 +196,36 @@ for flag in $pc_cflags; do
 done
 pie_cflags="$pc_cflags $cflags_pie"
 
-# The kind of program the Libs link: lightc.pc's ${libs_pie} or
-# ${libs_nopie}, after configure's PIE_DEFAULT. A program linked with
-# -static-pie is a DYN, and one linked with -static an EXEC. Where the
-# Libs link a PIE, every program here is compiled with cflags_pie.
-case " $libs " in
-    *" -static-pie "*) libs_type=DYN; cflags=$pie_cflags ;;
-    *) libs_type=EXEC ;;
+# The kind of program the Libs link: from 0.2.2 lightc.pc's ${libs_pie},
+# as configure's PIE_DEFAULT is yes, which link a static PIE with
+# -static-pie, a DYN. libs_nopie link a static executable with -static,
+# an EXEC, for a program that must be one. pkg-config --libs puts the -L
+# flags first, so the words are compared sorted.
+pc_variable() {
+    pkg-config --define-variable=prefix="$prefix" --variable="$1" lightc
+}
+libs_pie=$(pc_variable libs_pie)
+libs_nopie=$(pc_variable libs_nopie)
+[ -n "$libs_pie" ] && [ -n "$libs_nopie" ] || fail "lightc.pc has no libs_pie or no libs_nopie"
+sorted_words() {
+    printf '%s\n' $1 | LC_ALL=C sort | tr '\n' ' '
+}
+[ "$(sorted_words "$libs")" = "$(sorted_words "$libs_pie")" ] ||
+    fail "the Libs are not libs_pie, which link a static PIE, the default kind of program from 0.2.2 (configure's PIE_DEFAULT)"
+case " $libs_nopie " in
+    *" -static "*) ;;
+    *) fail "libs_nopie lack -static" ;;
 esac
+# Every program here is compiled with cflags_pie after the Cflags, as a
+# careful program is: it makes PIE code with a compiler that does not by
+# default, which a link with the Libs needs, and changes nothing with one
+# that does, as CI's GCC and clang do. Such objects link into a static
+# executable too. hello is also built with the Cflags alone, below.
+cflags=$pie_cflags
 
 # Every path the flags name must exist in the DESTDIR install, so nothing
 # is silently taken from an earlier install under the real prefix.
-for flag in $cflags $libs; do
+for flag in $cflags $libs $libs_nopie; do
     case $flag in
         -I*|-L*|-T*)
             path=${flag#-?}
@@ -212,7 +238,7 @@ for flag in $cflags $libs; do
     esac
 done
 
-# --- hello: static EXEC, no INTERP, a build ID, passes ci/elfcheck.sh, exits 0 ---
+# --- hello: a static PIE with the Libs, a static EXEC with libs_nopie ---
 
 # ci/elfcheck.sh checks the program headers: GNU_STACK, TLS, RWX and the
 # pages of the segments. It checks a PIE as it checks an EXEC, so the ELF
@@ -220,9 +246,11 @@ done
 # than lightc.pc says, are checked here. So is the build ID that Libs ask
 # for: a SHA-1 in a PT_NOTE that lies in the file's first page, which a
 # core dump keeps, so a crash report can be matched to the build.
+# check_hello EXE TYPE checks hello of the ELF type TYPE, DYN or EXEC, and
+# runs it.
 check_hello() {
     exe=$1
-    want_type=${2:-$libs_type}
+    want_type=$2
     elf_type=$(readelf -h "$exe" | awk '$1 == "Type:" { print $2 }')
     [ "$elf_type" = "$want_type" ] || fail "$exe: ELF type is ${elf_type:-unknown}, want $want_type"
     if readelf -lW "$exe" | grep -q '^ *INTERP '; then
@@ -249,16 +277,81 @@ check_hello() {
     echo "ok: $exe"
 }
 
+# check_pie_file checks the file of a static PIE, as lightc.pc's Libs and
+# libs_pie link one: a DYN with the DF_1_PIE flag and no INTERP, whose only
+# relocations are the R_*_RELATIVE ones that _start_pie applies
+# (src/reloc.c), none in its text and no REL table, and which enters at
+# _start_pie. readelf -r lists DT_RELR's relocations with no R_ type, as
+# all of them are relative.
+check_pie_file() {
+    exe=$1
+    [ "$(readelf -hW "$exe" | awk '$1 == "Type:" { print $2 }')" = DYN ] || fail "$exe is not a DYN"
+    if readelf -lW "$exe" | grep -q 'INTERP'; then fail "$exe has an INTERP header"; fi
+    readelf -dW "$exe" | grep -Eq '\(FLAGS_1\) +Flags:.* PIE' || fail "$exe has no DF_1_PIE flag"
+    if readelf -dW "$exe" | grep -Eq '\(TEXTREL\)|\(FLAGS\) .*TEXTREL'; then
+        fail "$exe has text relocations"
+    fi
+    other=$(readelf -rW "$exe" | awk '$3 ~ /^R_/ && $3 !~ /^R_(X86_64|AARCH64)_(RELATIVE|NONE)$/ { print $3 }' | sort -u | tr '\n' ' ')
+    [ -z "$other" ] || fail "$exe has relocations that _start_pie does not apply: $other"
+    if readelf -SW "$exe" | grep -q ' \.rel\.'; then
+        fail "$exe has a REL table, which _start_pie does not apply"
+    fi
+    # It enters at _start_pie, which relocates it, not at _start.
+    entry=$(readelf -hW "$exe" | awk '$1 == "Entry" { print $4 }')
+    start_pie=$(nm "$exe" | awk '$3 == "_start_pie" { print $1 }')
+    [ -n "$start_pie" ] || fail "$exe has no symbol _start_pie"
+    [ "$((entry))" -eq "$((0x$start_pie))" ] || fail "$exe enters at $entry, not at _start_pie (0x$start_pie)"
+}
+check_pie() {
+    check_hello "$1" DYN
+    check_pie_file "$1"
+}
+# check_exec checks hello as a static executable, as libs_nopie link one:
+# an EXEC with no dynamic section, which enters at _start and links
+# nothing of a PIE's, as it names no _start_pie.
+check_exec() {
+    check_hello "$1" EXEC
+    if readelf -lW "$1" | grep -q '^ *DYNAMIC '; then fail "$1 has a PT_DYNAMIC header"; fi
+    entry=$(readelf -hW "$1" | awk '$1 == "Entry" { print $4 }')
+    start=$(nm "$1" | awk '$3 == "_start" { print $1 }')
+    [ -n "$start" ] || fail "$1 has no symbol _start"
+    [ "$((entry))" -eq "$((0x$start))" ] || fail "$1 enters at $entry, not at _start (0x$start)"
+    if nm "$1" | awk '$3 == "_start_pie" { found = 1 } END { exit !found }'; then
+        fail "$1, a static executable, links _start_pie"
+    fi
+}
+
 # $cflags and $libs are unquoted on purpose: each is a list of words.
 $CC $cflags examples/hello.c $libs -o "$work/hello" ||
     fail "hello did not build in one step"
-check_hello "$work/hello"
+check_pie "$work/hello"
 
 $CC $cflags -c examples/hello.c -o "$work/hello-split.o" ||
-    fail "hello did not compile with Cflags alone"
+    fail "hello did not compile with the Cflags and cflags_pie"
 $CC "$work/hello-split.o" $libs -o "$work/hello-split" ||
     fail "hello did not link with Libs alone"
-check_hello "$work/hello-split"
+check_pie "$work/hello-split"
+
+# With the Cflags alone, as `cc $(pkg-config --cflags --libs lightc)`
+# builds it, where the compiler makes PIE code by default, as it then
+# defines __PIE__, as most distributions' GCC and clang do: only a
+# compiler that does not needs cflags_pie, as the docs say.
+if $CC $pc_cflags -dM -E -x c /dev/null 2>/dev/null | grep -q '^#define __PIE__ '; then
+    $CC $pc_cflags examples/hello.c $libs -o "$work/hello-plain" ||
+        fail "hello did not build with the Cflags alone and the Libs, though $CC makes PIE code by default"
+    check_pie "$work/hello-plain"
+else
+    echo "note: $CC does not make PIE code by default, so a program built with it adds cflags_pie, as hello above"
+fi
+
+# A static executable, which libs_nopie link: the objects compiled for the
+# static PIE link into one too.
+$CC $cflags examples/hello.c $libs_nopie -o "$work/hello-nopie" ||
+    fail "hello did not build in one step with libs_nopie"
+check_exec "$work/hello-nopie"
+$CC "$work/hello-split.o" $libs_nopie -o "$work/hello-split-nopie" ||
+    fail "hello did not link with libs_nopie"
+check_exec "$work/hello-split-nopie"
 
 # --- thread_local: compiles, then the link fails with lightc's ASSERT ---
 
@@ -281,17 +374,27 @@ int main(int argc, char **argv, char **envp) {
 }
 EOF
 
+# The linker script that the link flags $1 name with -T, by its file name.
+script_of() {
+    printf '%s\n' $1 | sed -n 's|^-T.*/||p'
+}
+
+# With the Libs, whose script is lightc-pie.ld, and with libs_nopie, whose
+# is lightc.ld: each script has the ASSERTs.
 $CC $cstd $cflags -c "$work/tls.c" -o "$work/tls.o" ||
     fail "the thread_local program did not compile"
-if $CC "$work/tls.o" $libs -o "$work/tls" 2> "$work/tls.log"; then
-    fail "the thread_local program linked"
-fi
-if ! grep -q 'lightc: thread_local is not supported' "$work/tls.log"; then
-    cat "$work/tls.log" >&2
-    fail "the thread_local link failed without lightc's message"
-fi
-echo "ok: thread_local program fails to link:"
-grep 'lightc: thread_local' "$work/tls.log"
+for kind_libs in "$libs" "$libs_nopie"; do
+    script=$(script_of "$kind_libs")
+    if $CC "$work/tls.o" $kind_libs -o "$work/tls" 2> "$work/tls.log"; then
+        fail "the thread_local program linked with $script"
+    fi
+    if ! grep -q 'lightc: thread_local is not supported' "$work/tls.log"; then
+        cat "$work/tls.log" >&2
+        fail "the thread_local link with $script failed without lightc's message"
+    fi
+    echo "ok: thread_local program fails to link with $script:"
+    grep 'lightc: thread_local' "$work/tls.log"
+done
 
 # A constructor or a destructor: nothing would run it, so the link fails.
 for kind in constructor destructor; do
@@ -308,14 +411,17 @@ int main(int argc, char **argv, char **envp) {
 EOF
     $CC $cstd $cflags -c "$work/$kind.c" -o "$work/$kind.o" ||
         fail "the $kind program did not compile"
-    if $CC "$work/$kind.o" $libs -o "$work/$kind" 2> "$work/$kind.log"; then
-        fail "the $kind program linked"
-    fi
-    if ! grep -q "lightc: ${kind}s are not supported" "$work/$kind.log"; then
-        cat "$work/$kind.log" >&2
-        fail "the $kind program's link failed without lightc's message"
-    fi
-    echo "ok: a $kind fails to link: $(grep -o "lightc: ${kind}s are not supported" "$work/$kind.log")"
+    for kind_libs in "$libs" "$libs_nopie"; do
+        script=$(script_of "$kind_libs")
+        if $CC "$work/$kind.o" $kind_libs -o "$work/$kind" 2> "$work/$kind.log"; then
+            fail "the $kind program linked with $script"
+        fi
+        if ! grep -q "lightc: ${kind}s are not supported" "$work/$kind.log"; then
+            cat "$work/$kind.log" >&2
+            fail "the $kind program's link with $script failed without lightc's message"
+        fi
+        echo "ok: a $kind fails to link with $script: $(grep -o "lightc: ${kind}s are not supported" "$work/$kind.log")"
+    done
 done
 
 # --- The ABI tag: another minor version's library does not link ---
@@ -333,15 +439,20 @@ cp "$lib" "$work/other.a"
 printf '__asm__(".globl lc_abi_%s_999\\n\\t.set lc_abi_%s_999, 0");\n' "$major" "$major" > "$work/other_version.c"
 $CC -c "$work/other_version.c" -o "$work/version.o" || fail "the other version.o did not compile"
 "${AR:-ar}" r "$work/other.a" "$work/version.o" 2>/dev/null
+# The Libs and libs_nopie, each with that copy in place of -llightc.
 other_libs=$(printf '%s\n' $libs | sed "s|^-llightc\$|$work/other.a|")
-if $CC "$work/hello-split.o" $other_libs -o "$work/hello-other" 2> "$work/other.log"; then
-    fail "hello linked against a liblightc.a of another minor version"
-fi
-grep -q "undefined reference to .$tag'" "$work/other.log" || {
-    cat "$work/other.log" >&2
-    fail "the link against another minor version failed without naming $tag"
-}
-echo "ok: hello does not link against a liblightc.a of minor version 999 ($tag missing)"
+other_nopie_libs=$(printf '%s\n' $libs_nopie | sed "s|^-llightc\$|$work/other.a|")
+for kind_libs in "$other_libs" "$other_nopie_libs"; do
+    script=$(script_of "$kind_libs")
+    if $CC "$work/hello-split.o" $kind_libs -o "$work/hello-other" 2> "$work/other.log"; then
+        fail "hello linked with $script against a liblightc.a of another minor version"
+    fi
+    grep -q "undefined reference to .$tag'" "$work/other.log" || {
+        cat "$work/other.log" >&2
+        fail "the link with $script against another minor version failed without naming $tag"
+    }
+    echo "ok: hello does not link with $script against a liblightc.a of minor version 999 ($tag missing)"
+done
 
 # --- A program built with the other NDEBUG agrees on lc_arena ---
 
@@ -917,20 +1028,28 @@ check_hello_links "$work/hello-nossp" "$work/hello-nossp.map" no
 $CC $cflags -fstack-protector-strong examples/hello.c $libs -Wl,-Map,"$work/hello-ssp.map" -o "$work/hello-ssp" ||
     fail "hello did not build with -fstack-protector-strong"
 check_hello_links "$work/hello-ssp" "$work/hello-ssp.map" yes
+# Those are static PIEs, which the Libs link; the last two again as static
+# executables, linked with libs_nopie.
+$CC $cflags -fno-stack-protector examples/hello.c $libs_nopie -Wl,-Map,"$work/hello-nossp-nopie.map" -o "$work/hello-nossp-nopie" ||
+    fail "hello did not build with -fno-stack-protector and libs_nopie"
+check_hello_links "$work/hello-nossp-nopie" "$work/hello-nossp-nopie.map" no
+$CC $cflags -fstack-protector-strong examples/hello.c $libs_nopie -Wl,-Map,"$work/hello-ssp-nopie.map" -o "$work/hello-ssp-nopie" ||
+    fail "hello did not build with -fstack-protector-strong and libs_nopie"
+check_hello_links "$work/hello-ssp-nopie" "$work/hello-ssp-nopie.map" yes
 
 # Nor does hello make a system call before main, as the heap's setup did
-# (arch_prctl, on x86_64), unless it is built with the stack protector:
-# under a seccomp filter that allows the execve that starts it, write and
+# (arch_prctl, on x86_64), but those its kind and its build need: under a
+# seccomp filter that allows the execve that starts it, write and
 # exit_group, and kills the process on any other call, it must print and
-# exit 0. With the stack protector, tcb.o's hook installs main's control
+# exit 0 with only those added. A static PIE, as the Libs link, makes one
+# mprotect, of its RELRO pages, read-only, before main: ONLY_RELRO allows
+# it, only with PROT_READ. A static executable, as libs_nopie link, makes
+# none. With the stack protector, tcb.o's hook installs main's control
 # block, whose word at %fs:0x28 is the canary, with one
-# arch_prctl(ARCH_SET_FS) on x86_64, and on aarch64 sets its thread
-# pointer and __stack_chk_guard with no system call: the second filter
-# allows that arch_prctl too, and only with ARCH_SET_FS, and is the first
-# on aarch64. ONLY_THREAD_POINTER builds the second. A static PIE makes one
-# mprotect too, of its RELRO pages, read-only, before main: the third
-# filter, of ONLY_RELRO, allows execve, write, exit_group and that
-# mprotect, only with PROT_READ.
+# arch_prctl(ARCH_SET_FS) on x86_64, and on aarch64 sets its thread pointer
+# and __stack_chk_guard with no system call: ONLY_THREAD_POINTER allows
+# that arch_prctl, only with ARCH_SET_FS, and adds nothing on aarch64. The
+# four launchers: only, only-tp, only-relro and only-tp-relro.
 cat > "$work/only.c" << 'EOF'
 #include <lightc/syscall.h>
 
@@ -950,9 +1069,22 @@ cat > "$work/only.c" << 'EOF'
 typedef struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } only_insn;
 typedef struct { uint16_t length; const only_insn *filter; } only_program;
 
+/* With the call's number loaded: allows the call nr, and goes on past
+ * these two instructions where it is another. */
+#define ONLY_ALLOW(nr) \
+    { ONLY_JEQ_K, 0, 1, (nr) }, { ONLY_RET_K, 0, 0, ONLY_RET_ALLOW }
+/* Allows the call nr where the low half of the argument at offset in
+ * struct seccomp_data is value, and kills the process where it is not;
+ * goes on past these five, with the number still loaded, where the call
+ * is another. */
+#define ONLY_ALLOW_ARG(nr, offset, value) \
+    { ONLY_JEQ_K, 0, 4, (nr) }, { ONLY_LD_W_ABS, 0, 0, (offset) }, \
+    { ONLY_JEQ_K, 0, 1, (value) }, { ONLY_RET_K, 0, 0, ONLY_RET_ALLOW }, \
+    { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS }
+
 /* Executes argv[1] under a filter that allows execve, write and exit_group,
- * and with ONLY_THREAD_POINTER on x86_64 arch_prctl(ARCH_SET_FS) too, and
- * with ONLY_RELRO mprotect(..., PROT_READ), by the offsets of struct
+ * with ONLY_THREAD_POINTER on x86_64 arch_prctl(ARCH_SET_FS) too, and with
+ * ONLY_RELRO mprotect(..., PROT_READ), by the offsets of struct
  * seccomp_data: nr at 0, arch at 4, the low half of the first argument at
  * 16 and of the third at 32. */
 int main(int argc, char **argv, char **envp) {
@@ -962,27 +1094,16 @@ int main(int argc, char **argv, char **envp) {
         { ONLY_JEQ_K, 1, 0, ONLY_AUDIT_ARCH },
         { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS },
         { ONLY_LD_W_ABS, 0, 0, 0 },
+        ONLY_ALLOW(SYS_execve),
+        ONLY_ALLOW(SYS_write),
+        ONLY_ALLOW(SYS_exit_group),
 #if defined(ONLY_THREAD_POINTER) && defined(__x86_64__)
-        { ONLY_JEQ_K, 6, 0, SYS_execve },
-        { ONLY_JEQ_K, 5, 0, SYS_write },
-        { ONLY_JEQ_K, 4, 0, SYS_exit_group },
-        { ONLY_JEQ_K, 0, 2, SYS_arch_prctl },
-        { ONLY_LD_W_ABS, 0, 0, 16 },
-        { ONLY_JEQ_K, 1, 0, 0x1002 },    /* ARCH_SET_FS */
-#elif defined(ONLY_RELRO)
-        { ONLY_JEQ_K, 6, 0, SYS_execve },
-        { ONLY_JEQ_K, 5, 0, SYS_write },
-        { ONLY_JEQ_K, 4, 0, SYS_exit_group },
-        { ONLY_JEQ_K, 0, 2, SYS_mprotect },
-        { ONLY_LD_W_ABS, 0, 0, 32 },
-        { ONLY_JEQ_K, 1, 0, 1 },         /* PROT_READ */
-#else
-        { ONLY_JEQ_K, 3, 0, SYS_execve },
-        { ONLY_JEQ_K, 2, 0, SYS_write },
-        { ONLY_JEQ_K, 1, 0, SYS_exit_group },
+        ONLY_ALLOW_ARG(SYS_arch_prctl, 16, 0x1002),     /* ARCH_SET_FS */
+#endif
+#if defined(ONLY_RELRO)
+        ONLY_ALLOW_ARG(SYS_mprotect, 32, 1),            /* PROT_READ */
 #endif
         { ONLY_RET_K, 0, 0, ONLY_RET_KILL_PROCESS },
-        { ONLY_RET_K, 0, 0, ONLY_RET_ALLOW },
     };
     only_program program = { (uint16_t)(sizeof filter / sizeof filter[0]), filter };
     if (lc_kernel_prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 3;
@@ -996,6 +1117,8 @@ $CC $cstd $cflags -DONLY_THREAD_POINTER "$work/only.c" $libs -o "$work/only-tp" 
     fail "the seccomp launcher that allows the thread pointer's arch_prctl did not build"
 $CC $cstd $cflags -DONLY_RELRO "$work/only.c" $libs -o "$work/only-relro" ||
     fail "the seccomp launcher that allows the RELRO's mprotect did not build"
+$CC $cstd $cflags -DONLY_THREAD_POINTER -DONLY_RELRO "$work/only.c" $libs -o "$work/only-tp-relro" ||
+    fail "the seccomp launcher that allows the thread pointer's arch_prctl and the RELRO's mprotect did not build"
 # Runs the program $2 under the launcher $1, which must let it print and
 # exit 0; $3 names the calls the launcher allows.
 run_only() {
@@ -1012,55 +1135,71 @@ run_only() {
         *) fail "$2 under a filter of $3 printed '$out'" ;;
     esac
 }
-run_only "$work/only" "$work/hello-nossp" "execve, write and exit_group"
-echo "ok: hello built with -fno-stack-protector makes no system call but write and exit_group"
-case $($CC -dumpmachine) in
-    x86_64*) tp_calls="execve, write, exit_group and arch_prctl(ARCH_SET_FS)" ;;
-    *) tp_calls="execve, write and exit_group" ;;
-esac
-run_only "$work/only-tp" "$work/hello-ssp" "$tp_calls"
-# On x86_64 that arch_prctl is needed, not only allowed: under the first
-# filter, hello built with the stack protector is killed by SIGSYS, 159
-# from the shell, with no core.
+# Runs the program $2 under the launcher $1, whose filter, of $3, lacks a
+# call it needs, $4: it must be killed by SIGSYS, 159 from the shell, with
+# no core.
+run_killed() {
+    status=0
+    (ulimit -c 0; exec "$1" "$2") > /dev/null 2>&1 || status=$?
+    [ "$status" -eq 159 ] ||
+        fail "$2 under a filter of $3 ended with status $status, not 159 (SIGSYS): has $4 gone?"
+}
+only_calls="execve, write and exit_group"
+relro_calls="execve, write, exit_group and mprotect(PROT_READ)"
 case $($CC -dumpmachine) in
     x86_64*)
-        status=0
-        (ulimit -c 0; exec "$work/only" "$work/hello-ssp") > /dev/null 2>&1 || status=$?
-        [ "$status" -eq 159 ] ||
-            fail "hello built with the stack protector under a filter of execve, write and exit_group ended with status $status, not 159 (SIGSYS): has its arch_prctl gone?"
+        x86_64=yes
+        tp_calls="execve, write, exit_group and arch_prctl(ARCH_SET_FS)"
+        tp_relro_calls="execve, write, exit_group, arch_prctl(ARCH_SET_FS) and mprotect(PROT_READ)"
+        ;;
+    *)
+        x86_64=no
+        tp_calls=$only_calls
+        tp_relro_calls=$relro_calls
         ;;
 esac
+
+# The static PIEs. The mprotect of the RELRO is needed, not only allowed.
+run_only "$work/only-relro" "$work/hello-nossp" "$relro_calls"
+run_killed "$work/only" "$work/hello-nossp" "$only_calls" "the mprotect of its RELRO"
+echo "ok: hello, a static PIE built with -fno-stack-protector, makes no system call but the mprotect of its RELRO, write and exit_group"
+run_only "$work/only-tp-relro" "$work/hello-ssp" "$tp_relro_calls"
+# On x86_64 that arch_prctl is needed, not only allowed.
+[ "$x86_64" = no ] || run_killed "$work/only-relro" "$work/hello-ssp" "$relro_calls" "its arch_prctl"
 if [ "$hello_ssp" = yes ]; then
-    run_only "$work/only-tp" "$work/hello-map" "$tp_calls"
+    run_only "$work/only-tp-relro" "$work/hello-map" "$tp_relro_calls"
 else
-    run_only "$work/only" "$work/hello-map" "execve, write and exit_group"
+    run_only "$work/only-relro" "$work/hello-map" "$relro_calls"
 fi
-echo "ok: hello built with the stack protector makes no system call but $tp_calls, and with the Cflags as its build says"
+echo "ok: hello, a static PIE built with the stack protector, makes no system call but $tp_relro_calls, and with the Cflags as its build says"
+
+# The static executables, which make no mprotect.
+run_only "$work/only" "$work/hello-nossp-nopie" "$only_calls"
+echo "ok: hello, a static executable built with -fno-stack-protector, makes no system call but write and exit_group"
+run_only "$work/only-tp" "$work/hello-ssp-nopie" "$tp_calls"
+[ "$x86_64" = no ] || run_killed "$work/only" "$work/hello-ssp-nopie" "$only_calls" "its arch_prctl"
+echo "ok: hello, a static executable built with the stack protector, makes no system call but $tp_calls"
 
 # What a program needs and nothing refers to, which the linker scripts
 # KEEP. The build ID check_hello checks above. The references to the ABI
 # tag: hello keeps its .lightc_abi, and fails to link against the library
-# of another minor version with lightc-tiny.ld too, as with lightc.ld
-# above; with its own library it links and runs.
+# of another minor version with lightc-tiny.ld too, as with lightc-pie.ld
+# and lightc.ld above; with its own library it links and runs. A program
+# built to be tiny is a static executable, as tiny mode links its own: it
+# links with libs_nopie and ldscript_tiny in place of their lightc.ld,
+# which docs/index.html's tiny example swaps in with the sed used here.
 readelf -SW "$work/hello-map" | grep -q ' \.lightc_abi ' ||
     fail "hello, linked with Libs, has no .lightc_abi section"
-# The Libs' script is lightc.ld, or lightc-pie.ld where they link a PIE,
-# whose tiny twin is ldscript_tiny_pie.
-if [ "$libs_type" = DYN ]; then
-    tiny_variable=ldscript_tiny_pie
-    script=lightc-pie
-else
-    tiny_variable=ldscript_tiny
-    script=lightc
-fi
-tiny=$(pkg-config --define-variable=prefix="$prefix" --variable=$tiny_variable lightc)
-[ -f "$tiny" ] || fail "lightc.pc's $tiny_variable, '$tiny', is no file"
-tiny_libs=$(printf '%s\n' $libs | sed "s|^-T.*/$script\.ld\$|-T$tiny|")
-tiny_other_libs=$(printf '%s\n' $other_libs | sed "s|^-T.*/$script\.ld\$|-T$tiny|")
-case " $(echo $tiny_libs) " in
+readelf -SW "$work/hello-nossp-nopie" | grep -q ' \.lightc_abi ' ||
+    fail "hello, linked with libs_nopie, has no .lightc_abi section"
+tiny=$(pc_variable ldscript_tiny)
+[ -f "$tiny" ] || fail "lightc.pc's ldscript_tiny, '$tiny', is no file"
+tiny_libs=$(echo "$libs_nopie" | sed "s|-T[^ ]*lightc\.ld|-T$tiny|")
+case " $tiny_libs " in
     *" -T$tiny "*) ;;
-    *) fail "the Libs name no -T with $script.ld to swap for $tiny" ;;
+    *) fail "libs_nopie name no -T with lightc.ld for docs/index.html's sed to swap for $tiny" ;;
 esac
+tiny_other_libs=$(printf '%s\n' $tiny_libs | sed "s|^-llightc\$|$work/other.a|")
 if $CC "$work/hello-split.o" $tiny_other_libs -o "$work/hello-other-tiny" 2> "$work/other-tiny.log"; then
     fail "hello linked with lightc-tiny.ld against a liblightc.a of another minor version"
 fi
@@ -1068,9 +1207,9 @@ grep -q "undefined reference to .$tag'" "$work/other-tiny.log" || {
     cat "$work/other-tiny.log" >&2
     fail "the link with lightc-tiny.ld against another minor version failed without naming $tag"
 }
-$CC "$work/hello-split.o" $tiny_libs -o "$work/hello-tiny" || fail "hello did not link with lightc-tiny.ld"
-out=$("$work/hello-tiny") || fail "hello linked with lightc-tiny.ld exited with status $?"
-echo "ok: hello keeps .lightc_abi, and with lightc-tiny.ld too does not link against minor version 999 ($tag missing)"
+$CC "$work/hello-split.o" $tiny_libs -o "$work/hello-tiny" || fail "hello did not link with libs_nopie and lightc-tiny.ld"
+check_exec "$work/hello-tiny"
+echo "ok: hello keeps .lightc_abi, and with lightc-tiny.ld too does not link against minor version 999 ($tag missing); with its own library it is a static executable"
 
 # The TLS sections, which the linker scripts' ASSERT checks: a
 # thread_local variable that nothing refers to still fails the link, as
@@ -1088,14 +1227,17 @@ int main(int argc, char **argv, char **envp) {
 EOF
 $CC $cstd $cflags -c "$work/tls_unused.c" -o "$work/tls_unused.o" ||
     fail "the program with an unused thread_local did not compile"
-if $CC "$work/tls_unused.o" $libs -o "$work/tls_unused" 2> "$work/tls_unused.log"; then
-    fail "the program with a thread_local that nothing refers to linked"
-fi
-grep -q 'lightc: thread_local is not supported' "$work/tls_unused.log" || {
-    cat "$work/tls_unused.log" >&2
-    fail "the link of a thread_local that nothing refers to failed without lightc's message"
-}
-echo "ok: a thread_local that nothing refers to fails to link too"
+for kind_libs in "$libs" "$libs_nopie"; do
+    script=$(script_of "$kind_libs")
+    if $CC "$work/tls_unused.o" $kind_libs -o "$work/tls_unused" 2> "$work/tls_unused.log"; then
+        fail "the program with a thread_local that nothing refers to linked with $script"
+    fi
+    grep -q 'lightc: thread_local is not supported' "$work/tls_unused.log" || {
+        cat "$work/tls_unused.log" >&2
+        fail "the link of a thread_local that nothing refers to with $script failed without lightc's message"
+    }
+done
+echo "ok: a thread_local that nothing refers to fails to link too, with lightc-pie.ld and lightc.ld"
 
 # The functions of the library's assembly objects, which a program keeps
 # by its calls, as it keeps those of the C sources: one that reaches each
@@ -1232,7 +1374,8 @@ for object in heap thread tcb coroutine lightio memory; do
     [ -s "$work/$object.syms" ] || fail "the installed $object.o defines no symbol"
 done
 hook_programs=0
-for exe in "$work/hello-map" "$work/hello-nossp" "$work/hello-ssp" "$work/forker" "$work/execer" "$work/stopper" "$work/asm" \
+for exe in "$work/hello-map" "$work/hello-nossp" "$work/hello-ssp" "$work/hello-nossp-nopie" "$work/hello-ssp-nopie" \
+           "$work/forker" "$work/execer" "$work/stopper" "$work/asm" \
            "$work/test_start_data" "$work/test_start_heap" "$work/host" "$work/host-ssp" "$work/arena"; do
     program_symbols "$exe" > "$work/exe.syms"
     for pair in heap:lc_tcb_bootstrap_main thread:lc_tcb_bootstrap_main tcb:lc_tcb_bootstrap_main \
@@ -1247,30 +1390,13 @@ for exe in "$work/hello-map" "$work/hello-nossp" "$work/hello-ssp" "$work/forker
 done
 echo "ok: in each of the $hook_programs programs checked, nm shows each startup hook defined where a symbol of its object is"
 
-# --- A static PIE: libs_pie links one, which loads at a random base ---
+# --- A static PIE: the Libs link one, which loads at a random base ---
 
-# lightc.pc gives the link flags of each kind of program, libs_pie and
-# libs_nopie, and Libs are one of them, configure's PIE_DEFAULT. hello
-# built with libs_pie, and with the tiny script, must be a static PIE: a
-# DYN with the DF_1_PIE flag and no INTERP, whose only relocations are the
-# R_*_RELATIVE ones that _start_pie applies (src/reloc.c), none in its
-# text and no REL table, and which enters at _start_pie. readelf -r lists
-# DT_RELR's relocations with no R_ type, as all of them are relative.
-pc_variable() {
-    pkg-config --define-variable=prefix="$prefix" --variable="$1" lightc
-}
-libs_pie=$(pc_variable libs_pie)
-libs_nopie=$(pc_variable libs_nopie)
-[ -n "$libs_pie" ] && [ -n "$libs_nopie" ] || fail "lightc.pc has no libs_pie or no libs_nopie"
-# pkg-config --libs puts the -L flags first, so the words are compared
-# sorted.
-sorted_words() {
-    printf '%s\n' $1 | LC_ALL=C sort | tr '\n' ' '
-}
-case $(sorted_words "$libs") in
-    "$(sorted_words "$libs_pie")"|"$(sorted_words "$libs_nopie")") ;;
-    *) fail "the Libs are neither libs_pie nor libs_nopie" ;;
-esac
+# libs_pie, which the Libs are, link a static PIE: they must pass
+# -static-pie and enter at _start_pie. hello linked with them is checked
+# above; here it is linked with ldscript_tiny_pie in place of their
+# ldscript_pie too, as ./configure tiny --pie links, and must be a static
+# PIE as well.
 case " $libs_pie " in
     *" -static-pie "*) ;;
     *) fail "libs_pie lack -static-pie" ;;
@@ -1287,69 +1413,37 @@ case " $(echo $tiny_libs_pie) " in
     *" -T$tiny_pie "*) ;;
     *) fail "libs_pie name no -T $pie_script to swap for $tiny_pie" ;;
 esac
-
-# check_pie_file checks the file of a static PIE; check_pie checks hello
-# as check_hello does too, and runs it.
-check_pie_file() {
-    exe=$1
-    [ "$(readelf -hW "$exe" | awk '$1 == "Type:" { print $2 }')" = DYN ] || fail "$exe is not a DYN"
-    if readelf -lW "$exe" | grep -q 'INTERP'; then fail "$exe has an INTERP header"; fi
-    readelf -dW "$exe" | grep -Eq '\(FLAGS_1\) +Flags:.* PIE' || fail "$exe has no DF_1_PIE flag"
-    if readelf -dW "$exe" | grep -Eq '\(TEXTREL\)|\(FLAGS\) .*TEXTREL'; then
-        fail "$exe has text relocations"
-    fi
-    other=$(readelf -rW "$exe" | awk '$3 ~ /^R_/ && $3 !~ /^R_(X86_64|AARCH64)_(RELATIVE|NONE)$/ { print $3 }' | sort -u | tr '\n' ' ')
-    [ -z "$other" ] || fail "$exe has relocations that _start_pie does not apply: $other"
-    if readelf -SW "$exe" | grep -q ' \.rel\.'; then
-        fail "$exe has a REL table, which _start_pie does not apply"
-    fi
-    # It enters at _start_pie, which relocates it, not at _start.
-    entry=$(readelf -hW "$exe" | awk '$1 == "Entry" { print $4 }')
-    start_pie=$(nm "$exe" | awk '$3 == "_start_pie" { print $1 }')
-    [ -n "$start_pie" ] || fail "$exe has no symbol _start_pie"
-    [ "$((entry))" -eq "$((0x$start_pie))" ] || fail "$exe enters at $entry, not at _start_pie (0x$start_pie)"
-}
-check_pie() {
-    check_hello "$1" DYN
-    check_pie_file "$1"
-}
-$CC $pie_cflags examples/hello.c $libs_pie -o "$work/hello-pie" || fail "hello did not build with libs_pie"
-check_pie "$work/hello-pie"
-$CC $pie_cflags -c examples/hello.c -o "$work/hello-split-pie.o" || fail "hello did not compile with cflags_pie"
-$CC "$work/hello-split-pie.o" $tiny_libs_pie -o "$work/hello-pie-tiny" || fail "hello did not link with lightc-tiny-pie.ld"
+$CC "$work/hello-split.o" $tiny_libs_pie -o "$work/hello-pie-tiny" || fail "hello did not link with lightc-tiny-pie.ld"
 check_pie "$work/hello-pie-tiny"
-echo "ok: hello, linked with libs_pie and with lightc-tiny-pie.ld, is a static PIE that enters at _start_pie"
+echo "ok: hello, linked with lightc-tiny-pie.ld, is a static PIE that enters at _start_pie"
 
-# The PIE scripts keep what lightc.ld keeps, and check what it checks:
-# hello keeps its .lightc_abi and fails to link against another minor
-# version's library, with either PIE script, and a thread_local, a
-# constructor or a destructor fails the link with the script's message.
-readelf -SW "$work/hello-pie" | grep -q ' \.lightc_abi ' ||
-    fail "hello, linked with libs_pie, has no .lightc_abi section"
-for pie_libs in "$libs_pie" "$tiny_libs_pie"; do
-    other_pie_libs=$(printf '%s\n' $pie_libs | sed "s|^-llightc\$|$work/other.a|")
-    if $CC "$work/hello-split-pie.o" $other_pie_libs -o "$work/hello-other-pie" 2> "$work/other-pie.log"; then
-        fail "hello linked with $(printf '%s\n' $pie_libs | sed -n 's|^-T||p') against a liblightc.a of another minor version"
-    fi
-    grep -q "undefined reference to .$tag'" "$work/other-pie.log" || {
-        cat "$work/other-pie.log" >&2
-        fail "a static PIE's link against another minor version failed without naming $tag"
-    }
-done
+# lightc-tiny-pie.ld keeps what the other scripts keep, and checks what
+# they check, as lightc-pie.ld does above: hello keeps its .lightc_abi and
+# fails to link against another minor version's library, and a
+# thread_local, a constructor or a destructor fails the link with the
+# script's message.
+readelf -SW "$work/hello-pie-tiny" | grep -q ' \.lightc_abi ' ||
+    fail "hello, linked with lightc-tiny-pie.ld, has no .lightc_abi section"
+other_pie_libs=$(printf '%s\n' $tiny_libs_pie | sed "s|^-llightc\$|$work/other.a|")
+if $CC "$work/hello-split.o" $other_pie_libs -o "$work/hello-other-pie" 2> "$work/other-pie.log"; then
+    fail "hello linked with lightc-tiny-pie.ld against a liblightc.a of another minor version"
+fi
+grep -q "undefined reference to .$tag'" "$work/other-pie.log" || {
+    cat "$work/other-pie.log" >&2
+    fail "the link with lightc-tiny-pie.ld against another minor version failed without naming $tag"
+}
 for kind in tls:"thread_local is not supported" constructor:"constructors are not supported" destructor:"destructors are not supported"; do
     object=${kind%%:*}
     message=${kind#*:}
-    $CC $cstd $pie_cflags -c "$work/$object.c" -o "$work/$object-pie.o" ||
-        fail "the $object program did not compile with cflags_pie"
-    if $CC "$work/$object-pie.o" $libs_pie -o "$work/$object-pie" 2> "$work/$object-pie.log"; then
-        fail "the $object program linked with libs_pie"
+    if $CC "$work/$object.o" $tiny_libs_pie -o "$work/$object-pie" 2> "$work/$object-pie.log"; then
+        fail "the $object program linked with lightc-tiny-pie.ld"
     fi
     grep -q "lightc: $message" "$work/$object-pie.log" || {
         cat "$work/$object-pie.log" >&2
-        fail "the $object program's link with libs_pie failed without lightc's message"
+        fail "the $object program's link with lightc-tiny-pie.ld failed without lightc's message"
     }
 done
-echo "ok: with the PIE scripts hello keeps .lightc_abi and does not link against minor version 999, and thread_local, a constructor and a destructor fail the link"
+echo "ok: with lightc-tiny-pie.ld hello keeps .lightc_abi and does not link against minor version 999, and thread_local, a constructor and a destructor fail the link"
 
 # A program with pointers in its data, which need relocations: a table of
 # function pointers and a pointer into .rodata, which it compares with the
@@ -1481,9 +1575,9 @@ int main(int argc, char **argv, char **envp) {
 }
 EOF
 $CC $cstd $cflags "$work/entry.c" $libs -o "$work/entry" || fail "the tracer did not build"
-first=$("$work/entry" "$work/hello-pie") || fail "the tracer could not read hello's entry point (status $?)"
-second=$("$work/entry" "$work/hello-pie") || fail "the tracer could not read hello's entry point (status $?)"
-link_entry=$(readelf -hW "$work/hello-pie" | awk '$1 == "Entry" { print $4 }')
+first=$("$work/entry" "$work/hello") || fail "the tracer could not read hello's entry point (status $?)"
+second=$("$work/entry" "$work/hello") || fail "the tracer could not read hello's entry point (status $?)"
+link_entry=$(readelf -hW "$work/hello" | awk '$1 == "Entry" { print $4 }')
 echo "hello's entry point: $link_entry in the file, $first and $second in two runs"
 [ "$first" != "$second" ] || fail "two runs of the static PIE hello loaded at the same base"
 [ "$((first))" -ne "$((link_entry))" ] || fail "the static PIE hello ran at the addresses of its file"
