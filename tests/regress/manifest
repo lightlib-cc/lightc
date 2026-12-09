@@ -150,3 +150,11 @@ SEC-parsers-1           gating
 SEC-startup-1           gating
 SEC-startup-2           gating
 SEC-fs-12               gating
+
+# S.10: log lines that stay one line of valid UTF-8: a JSON line that
+# copied bytes of no valid UTF-8 sequence, a text line that wrote the C1
+# controls, U+2028, U+2029 and such bytes as they were, and a level past
+# the tables
+SEC-parsers-2           gating
+SEC-parsers-4           gating
+SEC-parsers-6           gating

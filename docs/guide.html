@@ -629,15 +629,23 @@ Headers: `include/lightc/format.h`, `string.h`. Source: `src/format.c`, `src/str
 
 `log.h` writes leveled lines, `[INFO  tid:1234] message` in text mode or `{"ts":…,"level":"INFO","msg":"message","tid":1234}` in JSON, to fd 2 or to the fd that `lc_log_set_output` gives. Each line goes out in one system call with no lock, so lines of several threads and processes never mix in an `O_APPEND` file, a child can log after fork, and a signal handler can log at any time.
 
-A message is always one line. In text mode each control byte of it, below 0x20 or 0x7f, goes out as `\xNN`, with two lowercase hex digits, and a backslash as `\\`:
+A message is always one line of valid UTF-8, whatever bytes it holds. Both modes walk it a UTF-8 sequence at a time, as RFC 3629 has them, and replace each byte from 0x80 up that starts no well-formed sequence: a continuation byte with no lead, C0, C1, F5 to FF, or the first byte of an overlong form, a surrogate, a code point past U+10FFFF or a sequence cut short. They replace that one byte and go on at the next, so `E2 82 41`, a sequence that an `A` cuts short, is two replacements, then `A`. In text mode each control byte, below 0x20 or 0x7f, goes out as `\xNN`, with two lowercase hex digits, and so does each byte of a C1 control, U+0080 to U+009F, of U+2028 and U+2029, and each byte replaced; a backslash goes out as `\\`:
 
 | Message, as a C string | Text line |
 |---|---|
 | `"user bob\n[ERROR tid:1] forged"` | `[INFO  tid:1234] user bob\x0a[ERROR tid:1] forged` |
 | `"\x1b[2J"`, which clears a terminal | `[INFO  tid:1234] \x1b[2J` |
+| `"\xc2\x9b" "2J"`, U+009B, CSI, which clears one too | `[INFO  tid:1234] \xc2\x9b2J` |
+| `"one\xe2\x80\xa8two"`, U+2028 between two words | `[INFO  tid:1234] one\xe2\x80\xa8two` |
+| `"user=\xff"`, a byte of no UTF-8 sequence | `[INFO  tid:1234] user=\xff` |
+| `"caf\xc3\xa9"` | `[INFO  tid:1234] café` |
 | `"C:\\temp"` | `[INFO  tid:1234] C:\\temp` |
 
-So a newline in a message cannot start a forged line, nor an ESC a terminal's escape sequence, and as `\\` and `\xNN` are the only escapes, the text reads back to the message's bytes. Bytes from 0x80 up, UTF-8's, go out as they are; the C1 controls, U+0080 to U+009F, are not looked for, as `lc_string_has_control` does not look for them. A message with no byte to escape is written from where it is, whatever its length. A line with one is built in a buffer of 1024 bytes on the stack, its prefix and newline among them, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence and ends in `...`, as `LC_PRINT_LINE`'s does. A JSON line escapes as JSON does, `\n`, `\\` and `\u001b`, and is cut to 1024 bytes too, still valid JSON.
+So a newline in a message cannot start a forged line, nor an ESC or a C1 control a terminal's escape sequence; U+0085, U+2028 and U+2029, which end a line for a reader that splits lines the Unicode way, cannot split one; and as `\\` and `\xNN` are the only escapes, the text reads back to the message's bytes. Every other byte below 0x80, and every other well-formed sequence, goes out as it is. `lc_string_has_control` does not look for the C1 controls, as it takes the bytes from 0x80 up as UTF-8's, so a text it passes can still hold one, which the log escapes. A message with nothing to escape is written from where it is, whatever its length. A line with something to escape is built in a buffer of 1024 bytes on the stack, its prefix and newline among them, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence and ends in `...`, as `LC_PRINT_LINE`'s does.
+
+A JSON line escapes as JSON does: `"` and `\` as `\"` and `\\`, a newline, a carriage return and a tab as `\n`, `\r` and `\t`, and every other byte below 0x20 as `\u00XX`, such as `\u001b`. It writes a C1 control as `\u0080` to `\u009f`, U+2028 and U+2029 as `\u2028` and `\u2029`, and each byte replaced as `\ufffd`, the replacement character, so that the line is UTF-8, as RFC 8259 requires of JSON text, and a strict collector takes it: `"user=\xff"` gives `"msg":"user=\ufffd"`. 0x7f and every other well-formed sequence go out as they are. A JSON line is always built in 1024 bytes on the stack, and one that does not fit is cut after a whole escape and a whole sequence, still valid JSON.
+
+Each call that takes a level takes one above `LC_LOG_ERROR` as `LC_LOG_ERROR`, and one below `LC_LOG_DEBUG`, as `(lc_log_level)-1`, as `LC_LOG_DEBUG`, and `lc_log_set_level` takes the minimum so too: no message is lost, and no level reads past the tables of the levels' tags and names.
 
 `lc_log_reopen(path)` reopens the log once a rotation has renamed it, as logrotate's `postrotate` asks a daemon to with a SIGHUP:
 

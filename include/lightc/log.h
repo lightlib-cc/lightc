@@ -15,18 +15,44 @@
  * pipe, a signal) does the rest take a second write, and another line can
  * then come in between. As no lock is held, a child can log after fork.
  *
- * A message is always one line. In text mode each control byte of it,
- * below 0x20 or 0x7f, goes out as \xNN, with two lowercase hex digits, so
- * a newline in a message cannot start a line of its own, nor an ESC a
- * terminal's escape sequence; a backslash goes out as \\, so no message
- * can spell an escape, and the text reads back to the message's bytes.
- * Bytes from 0x80 up, UTF-8's, go out as they are. A message with no byte
- * to escape is written from where it is, whatever its length. A line with
- * one is built in a buffer of 1024 bytes on the stack, and one that does
- * not fit is cut after a whole escape and a whole UTF-8 sequence, and ends
- * in "..." before its newline, as LC_PRINT_LINE's does. A JSON line
- * escapes as JSON does, \n and \u001b, and is cut to 1024 bytes too,
- * staying valid JSON.
+ * A message is always one line of valid UTF-8, whatever bytes it holds.
+ * Both modes walk it a UTF-8 sequence at a time and check each as RFC 3629
+ * has it: a byte from 0x80 up that starts no well-formed sequence, as a
+ * continuation byte with no lead, C0, C1, F5 to FF, or the first byte of
+ * an overlong form, a surrogate (U+D800 to U+DFFF), a code point past
+ * U+10FFFF or a sequence cut short, is replaced, that one byte, and the
+ * walk goes on at the next: E2 82 41 is two replacements, then A.
+ *
+ * In text mode each control byte, below 0x20 or 0x7f, goes out as \xNN,
+ * with two lowercase hex digits, so a newline in a message cannot start a
+ * line of its own, nor an ESC a terminal's escape sequence. So does each
+ * byte of a C1 control, U+0080 to U+009F, as \xc2\x9b for U+009B, which a
+ * terminal can take as ESC [, and of U+2028 and U+2029, which end a line
+ * for a reader that splits lines the Unicode way, as U+0085 does; and so
+ * does each byte that is replaced. A backslash goes out as \\, so no
+ * message can spell an escape, and the text reads back to the message's
+ * bytes. Every other byte below 0x80, and every other well-formed
+ * sequence, goes out as it is.
+ *
+ * A JSON line escapes as JSON does: " and \ as \" and \\, a newline, a
+ * carriage return and a tab as \n, \r and \t, and every other byte below
+ * 0x20 as \u00XX, such as \u001b. It writes a C1 control as \u0080 to
+ * \u009f, U+2028 and U+2029 as \u2028 and \u2029, so that it too is one
+ * line for any reader and safe on a terminal, and each byte that is
+ * replaced as \ufffd, the replacement character, so that the line is
+ * UTF-8, as RFC 8259 requires of JSON text. 0x7f and every other
+ * well-formed sequence go out as they are.
+ *
+ * A text message with nothing to escape is written from where it is,
+ * whatever its length. A text line with something to escape, and every
+ * JSON line, is built in a buffer of 1024 bytes on the stack, and one
+ * that does not fit is cut after a whole escape and a whole UTF-8
+ * sequence: a text line then ends in "..." before its newline, as
+ * LC_PRINT_LINE's does, and a JSON line stays valid JSON.
+ *
+ * Each call that takes a level, lc_log_set_level's minimum among them,
+ * takes one above LC_LOG_ERROR as LC_LOG_ERROR, and one below LC_LOG_DEBUG,
+ * as (lc_log_level)-1, as LC_LOG_DEBUG, so no message is lost.
  *
  * Simple:
  *   lc_log(LC_LOG_INFO, "server started");
@@ -67,7 +93,9 @@ typedef struct {
 
 /* --- Configuration --- */
 
-/* Set the minimum log level. Messages below this are discarded. Default: LC_LOG_DEBUG. */
+/* Set the minimum log level. Messages below this are discarded. Default: LC_LOG_DEBUG.
+ * A level above LC_LOG_ERROR sets LC_LOG_ERROR, and one below LC_LOG_DEBUG
+ * sets LC_LOG_DEBUG, so ERROR lines are never discarded. */
 void lc_log_set_level(lc_log_level min_level);
 
 /* Set the output file descriptor. Default: STDERR (fd 2). The fd stays
