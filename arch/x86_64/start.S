@@ -72,8 +72,11 @@
  * What comes later attaches here. A step that must run before every hook,
  * as a static PIE's relocation of itself does, runs before _start: a
  * static PIE enters at _start_pie (start_pie.S), which relocates the
- * program, the hooks' GOT entries among them, and goes on as _start, so
- * that a program that is not a PIE links none of it. A hook that needs the
+ * program, the hooks' GOT entries among them, makes the pages of its RELRO
+ * read-only with one mprotect, and goes on as _start, so that a program
+ * that is not a PIE links none of it and makes no such call: its words
+ * that hold addresses and are only read are in its read-only segment from
+ * the kernel's mapping on (lightc.ld). A hook that needs the
  * thread pointer goes after lc_tcb_bootstrap_main, or is part of it, as
  * the stack protector's seed is. Nothing that runs before the seed may be
  * built with the stack protector, nor have a frame live across it: _start
@@ -258,13 +261,26 @@ lc_start_standard_fds:
     addq    $152, %rsp
     ret
 
+.size lc_start_standard_fds, . - lc_start_standard_fds
+
+/*
+ * lc_start_refuse: the program does not run. The process ends with
+ * exit_group(127), having written nothing, and hlt faults where even that
+ * returns, as lc_start_standard_fds says. It is that function's way out,
+ * and _start_pie's (start_pie.S) where the mprotect of a static PIE's
+ * RELRO pages fails. It is reached with a jump, from code that runs
+ * before the hooks, and needs no stack.
+ */
+.global lc_start_refuse
+.type lc_start_refuse, @function
+lc_start_refuse:
 .Lstd_refuse:
     movl    $127, %edi
     movl    $SYS_exit_group, %eax
     syscall
     hlt
 
-.size lc_start_standard_fds, . - lc_start_standard_fds
+.size lc_start_refuse, . - lc_start_refuse
 
 .section .rodata
 .Lstd_dev_full:

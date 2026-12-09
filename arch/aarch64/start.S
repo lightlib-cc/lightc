@@ -163,13 +163,23 @@ lc_start_standard_fds:
     add     sp, sp, #128
     ret
 
+.size lc_start_standard_fds, . - lc_start_standard_fds
+
+/*
+ * lc_start_refuse: exit_group(127), and brk where that returns, as on
+ * x86_64, whose start.S says when: lc_start_standard_fds's way out, and
+ * _start_pie's (start_pie.S) where the mprotect of its RELRO pages fails.
+ */
+.global lc_start_refuse
+.type lc_start_refuse, %function
+lc_start_refuse:
 .Lstd_refuse:
     mov     w0, #127
     mov     x8, #SYS_exit_group
     svc     #0
     brk     #0
 
-.size lc_start_standard_fds, . - lc_start_standard_fds
+.size lc_start_refuse, . - lc_start_refuse
 
 .section .rodata
 .Lstd_dev_full:

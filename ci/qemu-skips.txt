@@ -126,6 +126,13 @@ test_mount      9
 # child named ") (" is read from the line the kernel writes.
 test_time       2
 
+# test_pie runs the suite again under a seccomp filter that refuses or
+# kills at mprotect, to see that a static PIE makes one before main and a
+# static executable none; qemu-user runs no guest's filter, so that test
+# skips: one. Its other tests run, its runs of the suite again with the
+# job's binfmt_misc handler.
+test_pie        1
+
 # test_standard_fds's three tests that make /dev/null and /dev/full
 # something else, a device of other numbers, a regular file and a symlink,
 # do so in sandboxes of tests/sandbox.h, whose user namespace qemu-user's

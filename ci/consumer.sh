@@ -927,7 +927,10 @@ check_hello_links "$work/hello-ssp" "$work/hello-ssp.map" yes
 # arch_prctl(ARCH_SET_FS) on x86_64, and on aarch64 sets its thread
 # pointer and __stack_chk_guard with no system call: the second filter
 # allows that arch_prctl too, and only with ARCH_SET_FS, and is the first
-# on aarch64. ONLY_THREAD_POINTER builds the second.
+# on aarch64. ONLY_THREAD_POINTER builds the second. A static PIE makes one
+# mprotect too, of its RELRO pages, read-only, before main: the third
+# filter, of ONLY_RELRO, allows execve, write, exit_group and that
+# mprotect, only with PROT_READ.
 cat > "$work/only.c" << 'EOF'
 #include <lightc/syscall.h>
 
@@ -948,9 +951,10 @@ typedef struct { uint16_t code; uint8_t jt; uint8_t jf; uint32_t k; } only_insn;
 typedef struct { uint16_t length; const only_insn *filter; } only_program;
 
 /* Executes argv[1] under a filter that allows execve, write and exit_group,
- * and with ONLY_THREAD_POINTER on x86_64 arch_prctl(ARCH_SET_FS) too, by
- * the offsets of struct seccomp_data: nr at 0, arch at 4, the low half of
- * the first argument at 16. */
+ * and with ONLY_THREAD_POINTER on x86_64 arch_prctl(ARCH_SET_FS) too, and
+ * with ONLY_RELRO mprotect(..., PROT_READ), by the offsets of struct
+ * seccomp_data: nr at 0, arch at 4, the low half of the first argument at
+ * 16 and of the third at 32. */
 int main(int argc, char **argv, char **envp) {
     if (argc < 2) return 2;
     static const only_insn filter[] = {
@@ -965,6 +969,13 @@ int main(int argc, char **argv, char **envp) {
         { ONLY_JEQ_K, 0, 2, SYS_arch_prctl },
         { ONLY_LD_W_ABS, 0, 0, 16 },
         { ONLY_JEQ_K, 1, 0, 0x1002 },    /* ARCH_SET_FS */
+#elif defined(ONLY_RELRO)
+        { ONLY_JEQ_K, 6, 0, SYS_execve },
+        { ONLY_JEQ_K, 5, 0, SYS_write },
+        { ONLY_JEQ_K, 4, 0, SYS_exit_group },
+        { ONLY_JEQ_K, 0, 2, SYS_mprotect },
+        { ONLY_LD_W_ABS, 0, 0, 32 },
+        { ONLY_JEQ_K, 1, 0, 1 },         /* PROT_READ */
 #else
         { ONLY_JEQ_K, 3, 0, SYS_execve },
         { ONLY_JEQ_K, 2, 0, SYS_write },
@@ -983,6 +994,8 @@ EOF
 $CC $cstd $cflags "$work/only.c" $libs -o "$work/only" || fail "the seccomp launcher did not build"
 $CC $cstd $cflags -DONLY_THREAD_POINTER "$work/only.c" $libs -o "$work/only-tp" ||
     fail "the seccomp launcher that allows the thread pointer's arch_prctl did not build"
+$CC $cstd $cflags -DONLY_RELRO "$work/only.c" $libs -o "$work/only-relro" ||
+    fail "the seccomp launcher that allows the RELRO's mprotect did not build"
 # Runs the program $2 under the launcher $1, which must let it print and
 # exit 0; $3 names the calls the launcher allows.
 run_only() {
@@ -1476,18 +1489,26 @@ echo "hello's entry point: $link_entry in the file, $first and $second in two ru
 [ "$((first))" -ne "$((link_entry))" ] || fail "the static PIE hello ran at the addresses of its file"
 echo "ok: two runs of the static PIE hello load at different bases"
 
-# Its relocation makes no system call: under the seccomp filter of execve,
-# write and exit_group, as above, the program with pointers, which has
-# relocations to apply where hello may have none (x86_64's ld turns its
-# GOT loads into direct references), exits 0.
+# Its relocation makes no system call, and then _start_pie makes one, the
+# mprotect that makes its RELRO pages read-only: under the seccomp filter
+# of execve, write, exit_group and mprotect(PROT_READ), as above, the
+# program with pointers, which has relocations to apply where hello may
+# have none (x86_64's ld turns its GOT loads into direct references),
+# exits 0. That mprotect is needed, not only allowed: under the filter of
+# execve, write and exit_group, it is killed by SIGSYS, 159 from the
+# shell, with no core.
 status=0
-"$work/only" "$work/pointers-pie" || status=$?
+"$work/only-relro" "$work/pointers-pie" || status=$?
 case $status in
     0) ;;
-    159) fail "the static PIE with pointers made a system call other than write and exit_group, which killed it with SIGSYS" ;;
-    *) fail "the static PIE with pointers under a filter of execve, write and exit_group ended with status $status" ;;
+    159) fail "the static PIE with pointers made a system call other than write, exit_group and mprotect(PROT_READ), which killed it with SIGSYS" ;;
+    *) fail "the static PIE with pointers under a filter of execve, write, exit_group and mprotect(PROT_READ) ended with status $status" ;;
 esac
-echo "ok: the static PIE with pointers applies its relocations with no system call but exit_group"
+status=0
+(ulimit -c 0; exec "$work/only" "$work/pointers-pie") > /dev/null 2>&1 || status=$?
+[ "$status" -eq 159 ] ||
+    fail "the static PIE with pointers under a filter of execve, write and exit_group ended with status $status, not 159 (SIGSYS): has the mprotect of its RELRO gone?"
+echo "ok: the static PIE with pointers applies its relocations with no system call, and makes its RELRO read-only with one mprotect"
 
 # --- The intrinsics headers under -nostdinc, with lightc's <mm_malloc.h> ---
 

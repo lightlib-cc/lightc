@@ -4,39 +4,69 @@
 # Links small programs that each break one rule of ci/elfcheck.sh, and
 # some that break none, and checks that elfcheck fails each bad one with
 # exactly the rule it breaks and passes the good ones. It needs no lightc
-# build: each fixture is a small program with its own _start and
-# code, read-only data, data and bss, linked with lightc.ld, lightc-tiny.ld
-# or a copy of lightc.ld changed as below, or with the compiler's default
-# linker script. With each compiler, the fixtures and what elfcheck must
-# report are:
+# build: each fixture is a small program with its own _start and code,
+# read-only data, a const table of function pointers, data and bss, linked
+# with lightc.ld, lightc-tiny.ld, lightc-pie.ld, lightc-tiny-pie.ld or a
+# copy of one changed as below, or with the compiler's default linker
+# script. Its object is compiled with -fPIE, as lightc's are, so that the
+# table is in .data.rel.ro, but where it says -fno-pie, which puts the
+# table in .rodata. With each compiler, the fixtures and what elfcheck
+# must report are:
 #
 #   lightc.ld, lightc-tiny.ld  the scripts as they are: pass
+#   pie, tiny-pie     lightc-pie.ld and lightc-tiny-pie.ld as they are,
+#                     linked as a static PIE: pass
+#   stripped, tiny-pie-stripped
+#                     lightc.ld and tiny-pie without section headers, as
+#                     ./configure tiny strips them: pass, by the program
+#                     headers alone
 #   old-align         lightc.ld with ". = ALIGN(4096);" before .data, the
 #                     line of lightc 0.1.0, which put aarch64 hello's R E
 #                     LOAD at 0x4000b0 and its RW LOAD at 0x401000. The RW
 #                     LOAD shares a 64 KiB page with the R E one: page on
 #                     aarch64. x86_64 has 4 KiB pages, so there it passes.
-#   old-align-big     the same with 72 KiB of read-only data. On aarch64
-#                     the RW LOAD starts on the 64 KiB page after the one
-#                     the R E LOAD starts on, and the R E LOAD ends there,
-#                     so only its size shows the page they share: page on
-#                     aarch64, pass on x86_64
-#   old-align-edge    old-align with .rodata padded to the next 64 KiB
+#                     These four are of -fno-pie code.
+#   old-align-big     the same with 72 KiB of code. On aarch64 the RW LOAD
+#                     starts on the 64 KiB page after the one the R E LOAD
+#                     starts on, and the R E LOAD ends there, so only its
+#                     size shows the page they share: page on aarch64, pass
+#                     on x86_64
+#   old-align-edge    old-align with .text padded to the next 64 KiB
 #                     boundary, where the RW LOAD then starts: pass, since
 #                     the two LOADs touch no page in common
-#   no-align          lightc.ld without that line, so .data follows
-#                     .rodata on its page: page, on both arches
+#   no-align          lightc.ld without that line, so .data follows .text
+#                     on its page: page, on both arches
+#   old-layout        the layout of lightc.ld before 0.2.2, of -fno-pie
+#                     code: .rodata in the R E LOAD, after .text: rodata
+#   old-layout-pie    the same of -fPIE code, with its .data.rel.ro in the
+#                     RW LOAD: rodata and relro
+#   old-layout-stripped
+#                     old-layout without section headers: rodata, as it has
+#                     no PT_LOAD that is only readable
+#   relro-in-data     lightc.ld with .data.rel.ro and the GOT in the RW
+#                     LOAD, before .data: relro
+#   pie-no-relro      lightc-pie.ld without its PT_GNU_RELRO header, so
+#                     that _start_pie makes nothing read-only: relro
+#   pie-no-relro-stripped
+#                     the same without section headers, whose PT_DYNAMIC is
+#                     then writable from main on: relro
 #   no-gnu-stack      lightc.ld without its PT_GNU_STACK line, as in lightc
 #                     0.1.0: no-gnu-stack
 #   old-script        both, the program headers of lightc 0.1.0's
 #                     lightc.ld: no-gnu-stack and page on aarch64,
 #                     no-gnu-stack on x86_64
 #   rwx               lightc.ld with FLAGS(7), RWX, on the text PT_LOAD: rwx
-#   execstack         the default script and -z execstack: exec-stack
+#   execstack         the default script and -z execstack, of -fno-pie
+#                     code: exec-stack, and rodata where ld's default
+#                     script puts .rodata in the R E LOAD, as on aarch64,
+#                     where -z separate-code is not ld's default
 #   tls               a thread_local variable and the default script: tls
 #   pie-tls, static-pie-tls
 #                     the same linked as a PIE and as a static PIE: tls,
-#                     since elfcheck checks a PIE as an executable
+#                     since elfcheck checks a PIE as an executable. The
+#                     static PIE's .dynamic and GOT are in the default
+#                     script's PT_GNU_RELRO, which _start_pie would protect;
+#                     the PIE's interpreter protects its own
 #   shared-tls        a shared object with a thread_local variable, linked
 #                     as configure links build/test_plugin.so: pass, since
 #                     a shared object may have PT_TLS
@@ -63,7 +93,8 @@
 # CC defaults to gcc; each one must target x86_64 or aarch64. Nothing is
 # run, so a cross compiler works: CI runs this with gcc and
 # aarch64-linux-gnu-gcc. AR defaults to ar, READELF to readelf, which
-# elfcheck uses too. It exits 1 if anything did not behave as expected,
+# elfcheck uses too. OBJCOPY, which strips the section headers, defaults
+# to objcopy with CC's prefix, as configure takes it. It exits 1 if anything did not behave as expected,
 # after trying everything.
 
 set -eu
@@ -110,6 +141,16 @@ link() {
     fi
 }
 
+# strip NAME FROM: makes $arch-NAME, $arch-FROM without section headers,
+# with $objcopy.
+strip() {
+    if ! $objcopy --strip-section-headers "$dir/$arch-$2" "$dir/$arch-$1" > "$work/link.log" 2>&1; then
+        cat "$work/link.log"
+        fail "$arch-$1: $objcopy --strip-section-headers did not strip $arch-$2"
+        return 1
+    fi
+}
+
 # expect NAME RULES WHAT: elfcheck on the fixture $arch-NAME alone must
 # report each of RULES once and no other rule, or with RULES "pass" no rule
 # at all. WHAT says what the fixture is.
@@ -151,27 +192,34 @@ expect() {
 
 cat > "$work/hello.c" << 'EOF'
 /* An elfcheck fixture with code, read-only data, data and bss, as hello
- * has. It is never run. */
+ * has, and a const table of function pointers, which -fPIE puts in
+ * .data.rel.ro and -fno-pie in .rodata. It is never run. */
 const char message[] = "hello from an elfcheck fixture\n";
 char buffer[32] = "data";
 int count;
 
+static void tick(void) {
+    count++;
+}
+
+void (*const actions[])(void) = { tick };
+
 void _start(void) {
     for (;;) {
         buffer[count % 32] = message[count % 31];
-        count++;
+        actions[0]();
     }
 }
 EOF
 cat > "$work/big.c" << 'EOF'
-/* As hello.c, with more than 64 KiB of read-only data. */
-const char table[72 * 1024] = { 1 };
+/* As hello.c, with more than 64 KiB of code. */
+__asm__(".pushsection .text.big, \"ax\", %progbits\n.skip 72 * 1024\n.popsection");
 char buffer[32] = "data";
 int count;
 
 void _start(void) {
     for (;;) {
-        buffer[count % 32] = table[count % (72 * 1024)];
+        buffer[count % 32] = 1;
         count++;
     }
 }
@@ -238,16 +286,57 @@ derive() {
         fail "$1: sed '$2' did not change lightc.ld"
     fi
 }
-derive old-align.ld 's/^\( *\)\. = ALIGN(CONSTANT(MAXPAGESIZE)) .*/\1. = ALIGN(4096);/'
-derive no-align.ld '/^ *\. = ALIGN(CONSTANT(MAXPAGESIZE)) /d'
+# old-align and no-align change the ALIGN line between .text and .data,
+# the RW segment's, and leave the one before .text as it is.
+derive old-align.ld '/^ *\.text :/,/^ *\.data :/s/^\( *\)\. = ALIGN(CONSTANT(MAXPAGESIZE)) .*/\1. = ALIGN(4096);/'
+derive no-align.ld '/^ *\.text :/,/^ *\.data :/{/^ *\. = ALIGN(CONSTANT(MAXPAGESIZE)) /d;}'
 derive no-gnu-stack.ld '/PT_GNU_STACK/d'
 derive rwx.ld 's/^\( *text *PT_LOAD *\)FLAGS(5);/\1FLAGS(7);/'
+# .data.rel.ro and the GOT moved to the RW segment, before .data. elfcheck
+# finds them by the names of the sections, so they keep theirs.
+derive relro-in-data.ld '/^ *\.data\.rel\.ro :/,/}/d
+/^ *\.got/d
+/^ *\.data :/i\
+    .data.rel.ro : { *(.data.rel.ro.local .data.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.*) } :data\
+    .got : { *(.got) *(.igot) } :data
+'
+cp lightc-pie.ld lightc-tiny-pie.ld "$dir/"
+sed '/^ *gnu_relro *PT_GNU_RELRO /d' lightc-pie.ld > "$dir/pie-no-relro.ld"
+if cmp -s lightc-pie.ld "$dir/pie-no-relro.ld"; then
+    fail "pie-no-relro.ld: sed did not delete the PT_GNU_RELRO header of lightc-pie.ld"
+fi
 sed '/PT_GNU_STACK/d' "$dir/old-align.ld" > "$dir/old-script.ld"
-sed '/^ *\*(\.rodata\.\*)$/a\
+sed '/^ *\*(\.text\.\*)$/a\
         . = ALIGN(65536);' "$dir/old-align.ld" > "$dir/old-align-edge.ld"
 if cmp -s "$dir/old-align.ld" "$dir/old-align-edge.ld"; then
-    fail "old-align-edge.ld: sed did not pad .rodata in old-align.ld"
+    fail "old-align-edge.ld: sed did not pad .text in old-align.ld"
 fi
+
+# The layout of lightc.ld before 0.2.2: the read-only data in the text
+# segment, after the code, and .data.rel.ro in the RW one. lightc.ld's
+# .data.* took it into .data, whose name says nothing of it, so here it is
+# a section of its own, as ld's own scripts make it, and elfcheck can find
+# it by its name.
+cat > "$dir/old-layout.ld" << 'EOF'
+ENTRY(_start)
+PHDRS
+{
+    text  PT_LOAD FLAGS(5);
+    data  PT_LOAD FLAGS(6);
+    stack PT_GNU_STACK FLAGS(6);
+}
+SECTIONS
+{
+    . = 0x400000 + SIZEOF_HEADERS;
+    .text   : { *(.text) *(.text.*) } :text
+    .rodata : { *(.rodata) *(.rodata.*) } :text
+    . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
+    .data.rel.ro : { *(.data.rel.ro.local .data.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.*) } :data
+    .data   : { *(.data) *(.data.*) } :data
+    .bss    : { *(.bss) *(.bss.*) *(COMMON) } :data
+    /DISCARD/ : { *(.note.*) *(.comment) *(.eh_frame) *(.gnu.property) }
+}
+EOF
 sed 's/^\( *text *PT_LOAD *FILEHDR *PHDRS *\)FLAGS(5);/\1FLAGS(7);/' "$dir/shared.ld" > "$dir/shared-rwx.ld"
 sed '/PT_GNU_STACK/d' "$dir/shared.ld" > "$dir/shared-no-gnu-stack.ld"
 for script in shared-rwx.ld shared-no-gnu-stack.ld; do
@@ -271,6 +360,7 @@ for cc in "$@"; do
     # $cc is split into words, as configure splits CC.
     cflags="-O0 -ffreestanding -fno-stack-protector"
     if ! $cc $cflags -fno-pie -c "$work/hello.c" -o "$dir/$arch-hello.o" ||
+            ! $cc $cflags -fPIE -c "$work/hello.c" -o "$dir/$arch-hello-pie.o" ||
             ! $cc $cflags -fno-pie -c "$work/big.c" -o "$dir/$arch-big.o" ||
             ! $cc $cflags -fno-pie -c "$work/tls.c" -o "$dir/$arch-tls.o" ||
             ! $cc $cflags -fPIE -c "$work/tls.c" -o "$dir/$arch-tls-pie.o"; then
@@ -278,12 +368,45 @@ for cc in "$@"; do
         continue
     fi
     exe="-nostdlib -static -no-pie"
+    pie="-nostdlib -static-pie -Wl,--defsym=_start_pie=_start"
     hello=$dir/$arch-hello.o
+    hello_pie=$dir/$arch-hello-pie.o
+    # objcopy with CC's prefix, as configure takes it: the host's may not
+    # write an aarch64 file.
+    objcopy=${OBJCOPY:-}
+    if [ -z "$objcopy" ]; then
+        objcopy=objcopy
+        for word in $cc; do
+            case ${word##*/} in
+                *-gcc) ! command -v "${word%gcc}objcopy" > /dev/null 2>&1 || objcopy=${word%gcc}objcopy ;;
+            esac
+        done
+    fi
 
     for script in lightc.ld lightc-tiny.ld; do
-        link "$script" $exe -T "$dir/$script" "$hello" &&
+        link "$script" $exe -T "$dir/$script" "$hello_pie" &&
             expect "$script" pass "$script as it is"
     done
+    link pie $pie -T "$dir/lightc-pie.ld" "$hello_pie" &&
+        expect pie pass "lightc-pie.ld as it is"
+    link tiny-pie $pie -T "$dir/lightc-tiny-pie.ld" "$hello_pie" &&
+        expect tiny-pie pass "lightc-tiny-pie.ld as it is"
+    strip stripped lightc.ld &&
+        expect stripped pass "lightc.ld without section headers"
+    strip tiny-pie-stripped tiny-pie &&
+        expect tiny-pie-stripped pass "lightc-tiny-pie.ld without section headers"
+    link old-layout $exe -T "$dir/old-layout.ld" "$hello" &&
+        expect old-layout rodata "the layout before 0.2.2"
+    link old-layout-pie $exe -T "$dir/old-layout.ld" "$hello_pie" &&
+        expect old-layout-pie "rodata relro" "the layout before 0.2.2, of -fPIE code"
+    strip old-layout-stripped old-layout &&
+        expect old-layout-stripped rodata "the layout before 0.2.2 without section headers"
+    link relro-in-data $exe -T "$dir/relro-in-data.ld" "$hello_pie" &&
+        expect relro-in-data relro "lightc.ld with .data.rel.ro and the GOT in the RW LOAD"
+    link pie-no-relro $pie -T "$dir/pie-no-relro.ld" "$hello_pie" &&
+        expect pie-no-relro relro "lightc-pie.ld without PT_GNU_RELRO"
+    strip pie-no-relro-stripped pie-no-relro &&
+        expect pie-no-relro-stripped relro "lightc-pie.ld without PT_GNU_RELRO or section headers"
     if [ "$arch" = aarch64 ]; then
         old_align=page old_script="no-gnu-stack page" page=65536
     else
@@ -292,22 +415,22 @@ for cc in "$@"; do
     link old-align $exe -T "$dir/old-align.ld" "$hello" &&
         expect old-align "$old_align" "lightc.ld with lightc 0.1.0's ALIGN(4096) before .data"
     if link old-align-big $exe -T "$dir/old-align.ld" "$dir/$arch-big.o"; then
-        # The two LOADs must start on different pages, or this fixture
-        # would show nothing old-align does not.
-        starts=$("$READELF" -lW "$dir/$arch-old-align-big" | awk '$1 == "LOAD" { print $3 }' |
+        # The R E and RW LOADs, the last two, must start on different
+        # pages, or this fixture would show nothing old-align does not.
+        starts=$("$READELF" -lW "$dir/$arch-old-align-big" | awk '$1 == "LOAD" { print $3 }' | tail -n 2 |
             while read -r vaddr; do echo $((vaddr / page)); done | sort -u | wc -l)
         if [ $((starts)) -eq 2 ]; then
-            expect old-align-big "$old_align" "old-align with 72 KiB of read-only data"
+            expect old-align-big "$old_align" "old-align with 72 KiB of code"
         else
             fail "$arch-old-align-big: its LOADs do not start on two different pages:"
             "$READELF" -lW "$dir/$arch-old-align-big" | sed 's/^/    /'
         fi
     fi
     if link old-align-edge $exe -T "$dir/old-align-edge.ld" "$hello"; then
-        # The R E LOAD, the first, must end right where the RW LOAD starts,
-        # on a 64 KiB boundary, or this fixture would show nothing
+        # The R E LOAD, the second, must end right where the RW LOAD
+        # starts, on a 64 KiB boundary, or this fixture would show nothing
         # old-align does not.
-        if "$READELF" -lW "$dir/$arch-old-align-edge" | awk '$1 == "LOAD" { print $3, $6 }' | {
+        if "$READELF" -lW "$dir/$arch-old-align-edge" | awk '$1 == "LOAD" { print $3, $6 }' | tail -n 2 | {
                 read -r text_vaddr text_memsz && read -r data_vaddr data_memsz &&
                     [ $((text_vaddr + text_memsz)) -eq $((data_vaddr)) ] &&
                     [ $((data_vaddr % 65536)) -eq 0 ]
@@ -326,8 +449,16 @@ for cc in "$@"; do
         expect old-script "$old_script" "both, as lightc 0.1.0's lightc.ld"
     link rwx $exe -T "$dir/rwx.ld" "$hello" &&
         expect rwx rwx "lightc.ld with an RWX text PT_LOAD"
-    link execstack $exe -Wl,-z,execstack "$hello" &&
-        expect execstack exec-stack "the default script and -z execstack"
+    # Where ld's default script puts .rodata in the R E LOAD, without -z
+    # separate-code, elfcheck must say so too: readelf's section to
+    # segment mapping then names .text and .rodata on one line.
+    if link execstack $exe -Wl,-z,execstack "$hello"; then
+        execstack=exec-stack
+        if "$READELF" -lW "$dir/$arch-execstack" | grep -q -e ' \.text .*\.rodata' -e ' \.rodata .*\.text'; then
+            execstack="exec-stack rodata"
+        fi
+        expect execstack "$execstack" "the default script and -z execstack"
+    fi
     link tls $exe "$dir/$arch-tls.o" &&
         expect tls tls "thread_local, the default script"
     link pie-tls -nostdlib -pie "$dir/$arch-tls-pie.o" &&

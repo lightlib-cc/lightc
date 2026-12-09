@@ -1,7 +1,9 @@
 /*
  * lightc — tiny linker script
- * Two segments, minimal alignment waste, plus a non-executable stack, and
- * a note segment for the build ID inside the text one.
+ * lightc.ld's three segments, read-only data (R), text (R+X) and data
+ * (R+W), with minimal alignment waste, plus a non-executable stack, and a
+ * note segment for the build ID inside the read-only one. lightc.ld says
+ * why .data.rel.ro and the GOT go with .rodata.
  */
 
 ENTRY(_start)
@@ -15,10 +17,11 @@ ASSERT(!DEFINED(_DYNAMIC),
 
 PHDRS
 {
-    text  PT_LOAD FLAGS(5);          /* R+X */
-    data  PT_LOAD FLAGS(6);          /* R+W */
-    note  PT_NOTE FLAGS(4);          /* R: the build ID */
-    stack PT_GNU_STACK FLAGS(6);     /* non-executable stack */
+    rodata PT_LOAD FLAGS(4);         /* R */
+    text   PT_LOAD FLAGS(5);         /* R+X */
+    data   PT_LOAD FLAGS(6);         /* R+W */
+    note   PT_NOTE FLAGS(4);         /* R: the build ID */
+    stack  PT_GNU_STACK FLAGS(6);    /* non-executable stack */
 }
 
 SECTIONS
@@ -31,18 +34,26 @@ SECTIONS
      * look at, and .lightc_abi. lightc.ld says more. */
 
     /* The build ID that --build-id writes, which lightc's link flags ask
-     * for: first in the text segment, so it lies in the file's first page,
-     * which a core dump keeps of each mapping of an ELF file, and a crash
-     * report or a debug file can be matched to the build. Every other note
-     * is discarded below; this rule comes first, so it wins. */
-    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :text :note
+     * for: first in the read-only segment, so it lies in the file's first
+     * page, which a core dump keeps of each mapping of an ELF file, and a
+     * crash report or a debug file can be matched to the build. Every
+     * other note is discarded below; this rule comes first, so it wins. */
+    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :rodata :note
+
+    /* Read-only from the first instruction on (see lightc.ld). These come
+     * before .data's .data.*, so they take .data.rel.ro.*. */
+    .rodata       : { *(.rodata) *(.rodata.*) } :rodata
+    .data.rel.ro  : { *(.data.rel.ro.local .data.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.*) } :rodata
+    .got          : { *(.got) *(.igot) } :rodata
+    .got.plt      : { *(.got.plt) *(.igot.plt) } :rodata
+
+    /* Next max-page in the address space, same offset within the page, as
+     * before each segment: no two segments share a (up to 64 KiB) page, yet
+     * the file needs no padding (see lightc.ld). */
+    . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
 
     .text   : { *(.text) *(.text.*) } :text
-    .rodata : { *(.rodata) *(.rodata.*) } :text
 
-    /* Next max-page in the address space, same offset within the page: the RW
-     * segment never shares a (up to 64 KiB) page with R+X text, yet needs no
-     * file padding. */
     . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
 
     .data : { *(.data) *(.data.*) } :data

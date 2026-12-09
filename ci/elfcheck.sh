@@ -2,9 +2,12 @@
 # lightc — program header check of built binaries
 #
 # Reads the program headers (readelf -lW) of every ELF executable and
-# shared object it is given or finds, and fails on the ones the kernel
-# would load with a writable and executable mapping, an executable stack,
-# or a page that two segments need with different protections.
+# shared object it is given or finds, and its section headers (readelf
+# -SW), and fails on the ones the kernel would load with a writable and
+# executable mapping, an executable stack, or a page that two segments
+# need with different protections, and on an executable whose read-only
+# data could run as code, or whose words that hold addresses and are only
+# read are writable from main on.
 #
 # An executable fails on
 #
@@ -16,15 +19,44 @@
 #   exec-stack    a PT_GNU_STACK header with the E flag;
 #   tls           a PT_TLS header: lightc gives a program no static TLS,
 #                 so its thread_local data would have no storage;
-#   page          an R E PT_LOAD and an RW PT_LOAD that touch the same
-#                 page. The kernel maps each PT_LOAD over whole pages with
-#                 MAP_FIXED, so the later one takes over the page they share
-#                 and the program faults on the code or the data in it. The
-#                 page is 64 KiB on aarch64: kernels there use 4, 16 or 64
-#                 KiB pages, and 64 KiB is ld's max page size there. It is
-#                 4 KiB on x86_64, its only page size: the same failure, and
-#                 the same check at no extra cost, so a linker script that
-#                 put .data on the last page of .rodata fails here.
+#   page          two PT_LOADs of different flags, as R E and RW, or R
+#                 and R E, that touch the same page. The kernel maps each
+#                 PT_LOAD over whole pages with MAP_FIXED, so the later one
+#                 takes over the page they share and the program faults on
+#                 the code or the data in it, or the page has a protection
+#                 the other did not ask for. The page is 64 KiB on aarch64:
+#                 kernels there use 4, 16 or 64 KiB pages, and 64 KiB is
+#                 ld's max page size there. It is 4 KiB on x86_64, its only
+#                 page size: the same failure, and the same check at no
+#                 extra cost, so a linker script that put .data on the last
+#                 page of .rodata fails here;
+#   rodata        a section .rodata or .rodata.* in an executable PT_LOAD,
+#                 where its bytes, which the program's input may choose,
+#                 could run as code. lightc's scripts give the read-only
+#                 data a PT_LOAD of its own, only readable;
+#   relro         a section .data.rel.ro or .data.rel.ro.*, .got or .got.*,
+#                 or .dynamic, the words that hold addresses and are only
+#                 read, that is writable from main on, where a write that
+#                 a bug lets through could redirect a call. In a static
+#                 executable (ET_EXEC) it must be in a PT_LOAD that is not
+#                 writable, as lightc.ld and lightc-tiny.ld put it: lightc's
+#                 _start makes no page read-only. In a static PIE it may be
+#                 in a writable one if the pages that _start_pie makes
+#                 read-only before main cover it: those of the PT_GNU_RELRO
+#                 header, as src/reloc.c rounds them, on every page size of
+#                 the arch, 4 KiB on x86_64 and 4, 16 and 64 KiB on aarch64.
+#                 A PIE's RELRO in no PT_LOAD, which _start_pie stops on,
+#                 fails too. A program with a PT_INTERP is protected by its
+#                 interpreter, which reads PT_GNU_RELRO itself, and is not
+#                 held to this rule.
+#
+# The rodata and relro rules find the sections by the section headers. A
+# file without them, as ./configure tiny's strip leaves, is held to the
+# layout of lightc's scripts instead: an executable fails rodata without a
+# PT_LOAD that is only readable, the read-only data's, and a static PIE
+# fails relro unless the pages _start_pie makes read-only cover its
+# PT_DYNAMIC, as they do the dynamic section in lightc-pie.ld and
+# lightc-tiny-pie.ld. Its ok line says "no section headers".
 #
 # A shared object fails only on rwx, no-gnu-stack and exec-stack. The
 # kernel reads only the program's PT_GNU_STACK, but glibc's ld.so takes a
@@ -38,7 +70,9 @@
 # build/test_plugin.so is linked with the compiler's default linker script,
 # for the page size of the ld that linked it, and lc_library_open refuses
 # one with two segments of different protections on one page of the
-# kernel's.
+# kernel's. Nor to rodata and relro: lightc builds no shared object but
+# those plugins, and their loader, lc_library_open or glibc's ld.so,
+# protects their PT_GNU_RELRO itself.
 #
 # A PIE is an executable, though its ELF type is ET_DYN as a shared
 # object's is. It is told apart by a PT_INTERP header, or by DF_1_PIE in
@@ -106,8 +140,9 @@ elf_kind() {
     echo "$type $machine"
 }
 
-# The program headers as lines "TYPE VADDR MEMSZ FLAGS", where FLAGS is
-# readelf's R, W and E, such as "R E" or "RW", or empty. readelf -lW puts
+# The program headers as lines "TYPE VADDR MEMSZ COMPACT FLAGS", where
+# FLAGS is readelf's R, W and E, such as "R E" or "RW", or empty, and
+# COMPACT the same without spaces, as "RE", or "-" for none. readelf -lW puts
 # one header on a line: Type, Offset, VirtAddr, PhysAddr, FileSiz, MemSiz,
 # then the flags in up to two fields, then Align. Offset is the first field
 # that starts with 0x, so this reads the fields from it and from the end,
@@ -126,9 +161,32 @@ in_headers {
     for (j = 2; j < i; j++)
         type = type "_" $j
     flags = ""
-    for (j = i + 5; j < NF; j++)
+    compact = ""
+    for (j = i + 5; j < NF; j++) {
         flags = flags (flags == "" ? "" : " ") $j
-    print type, $(i + 1), $(i + 4), flags
+        compact = compact $j
+    }
+    print type, $(i + 1), $(i + 4), (compact == "" ? "-" : compact), flags
+}
+'
+
+# The sections of the rodata and relro rules, from readelf -SW, as lines
+# "RULE NAME ADDR SIZE": those that take memory (flag A) and are not
+# empty. readelf -SW puts one on a line: "[Nr]", where Nr may follow a
+# space, then Name, Type, Address, Off, Size, ES, Flg, Lk, Inf and Al;
+# Flg is missing where a section has no flag.
+SECTIONS='
+/^ *\[ *[0-9]+\]/ {
+    line = $0
+    sub(/^ *\[ *[0-9]+\] */, "", line)
+    n = split(line, f, " ")
+    if (n < 10 || f[7] !~ /A/ || f[5] ~ /^0+$/)
+        next
+    name = f[1]
+    if (name ~ /^\.rodata(\..*)?$/)
+        print "rodata", name, "0x" f[3], "0x" f[5]
+    else if (name ~ /^\.data\.rel\.ro(\..*)?$/ || name ~ /^\.got(\..*)?$/ || name == ".dynamic")
+        print "relro", name, "0x" f[3], "0x" f[5]
 }
 '
 
@@ -150,23 +208,162 @@ hex() {
     printf '0x%x' $(($1))
 }
 
-# The page rule: every R E PT_LOAD against every RW one. Each list holds
-# "first:last:vaddr" for a segment: the first and last page it touches,
-# and its address.
+# readelf's flags for COMPACT flags: "R E" for RE.
+spaced() {
+    case $1 in
+        RE) echo "R E" ;;
+        E)  echo "E" ;;
+        *)  echo "$1" ;;
+    esac
+}
+
+# The page rule: every PT_LOAD against every later one of other flags.
+# $page_loads holds "first:last:vaddr:flags" for each: the first and last
+# page it touches, its address and its compact flags.
 check_pages() {
-    for x in $text_loads; do
-        for w in $data_loads; do
+    rest_loads=$page_loads
+    for x in $page_loads; do
+        rest_loads=${rest_loads#* }
+        for w in $rest_loads; do
+            [ "${x##*:}" != "${w##*:}" ] || continue
             x_first=${x%%:*} x_rest=${x#*:}
             w_first=${w%%:*} w_rest=${w#*:}
             x_last=${x_rest%%:*} w_last=${w_rest%%:*}
+            x_rest=${x_rest#*:} w_rest=${w_rest#*:}
             if [ "$x_first" -le "$w_last" ] && [ "$w_first" -le "$x_last" ]; then
                 shared=$x_first
                 [ "$w_first" -le "$shared" ] || shared=$w_first
-                fail "page: the R E LOAD at $(hex "${x_rest#*:}") and the RW LOAD at" \
-                    "$(hex "${w_rest#*:}") share the $page_kib KiB page at $(hex $((shared * page)))"
+                fail "page: the $(spaced "${x_rest#*:}") LOAD at $(hex "${x_rest%%:*}") and the" \
+                    "$(spaced "${w_rest#*:}") LOAD at $(hex "${w_rest%%:*}") share the $page_kib KiB" \
+                    "page at $(hex $((shared * page)))"
             fi
         done
     done
+}
+
+# load_of ADDR: the PT_LOAD of $loads, "vaddr:memsz:flags" each, whose
+# memory holds ADDR, in load_vaddr and load_flags; both empty for none.
+load_of() {
+    load_vaddr= load_flags=
+    for l in $loads; do
+        l_vaddr=${l%%:*} l_rest=${l#*:}
+        if [ $(($1)) -ge $((l_vaddr)) ] && [ $(($1 - l_vaddr)) -lt $((${l_rest%%:*})) ]; then
+            load_vaddr=$l_vaddr load_flags=${l_rest#*:}
+        fi
+    done
+}
+
+# relro_pages PAGE: the pages that _start_pie makes read-only with pages of
+# PAGE bytes, as lc_start_relocate in src/reloc.c finds them, from
+# prot_start to prot_end, both 0 for none. Fails where it stops the
+# program, on a PT_GNU_RELRO in no PT_LOAD. From the page of the
+# PT_GNU_RELRO's first byte to the start of the page its end is on, or,
+# where it reaches the end of its PT_LOAD, to the end of that PT_LOAD's
+# last page, unless another PT_LOAD starts on that page.
+relro_pages() {
+    prot_start=0 prot_end=0
+    [ -n "$relro_vaddr" ] && [ $((relro_memsz)) -gt 0 ] || return 0
+    r_first=$((relro_vaddr)) r_last=$((relro_vaddr + relro_memsz))
+    r_load_end=0 r_next=-1
+    for l in $loads; do
+        l_vaddr=$((${l%%:*})) l_rest=${l#*:}
+        if [ "$l_vaddr" -gt "$r_first" ]; then
+            if [ "$r_next" -lt 0 ] || [ "$l_vaddr" -lt "$r_next" ]; then
+                r_next=$l_vaddr
+            fi
+        elif [ $((r_first - l_vaddr)) -lt $((${l_rest%%:*})) ]; then
+            r_load_end=$((l_vaddr + ${l_rest%%:*}))
+        fi
+    done
+    [ "$r_load_end" -ne 0 ] || return 1
+    r_start=$((r_first / $1 * $1)) r_end=$((r_last / $1 * $1))
+    if [ "$r_last" -ge "$r_load_end" ]; then
+        r_end=$(((r_load_end + $1 - 1) / $1 * $1))
+        if [ "$r_next" -ge 0 ] && [ "$r_next" -lt "$r_end" ]; then
+            r_end=$((r_load_end / $1 * $1))
+        fi
+    fi
+    if [ "$r_end" -gt "$r_start" ]; then
+        prot_start=$r_start prot_end=$r_end
+    fi
+}
+
+# relro_covers NAME ADDR SIZE: in a static PIE, whether the pages
+# _start_pie makes read-only cover SIZE bytes at ADDR on every page size
+# of $relro_page_sizes; if not, adds what is wrong to $relro_bad.
+relro_covers() {
+    if [ -z "$relro_vaddr" ]; then
+        relro_bad="$relro_bad; $1 at $(hex "$2"): in a writable LOAD, and no PT_GNU_RELRO names it"
+        return 1
+    fi
+    for p in $relro_page_sizes; do
+        if ! relro_pages "$p"; then
+            relro_bad="$relro_bad; $1 at $(hex "$2"): the PT_GNU_RELRO at $(hex "$relro_vaddr")"
+            relro_bad="$relro_bad is in no PT_LOAD, so _start_pie stops the program"
+            return 1
+        fi
+        if [ "$prot_end" -eq 0 ]; then
+            relro_bad="$relro_bad; $1 at $(hex "$2"): in a writable LOAD, and _start_pie makes"
+            relro_bad="$relro_bad no page read-only with $((p / 1024)) KiB pages"
+            return 1
+        fi
+        if [ $(($2)) -lt "$prot_start" ] || [ $(($2 + $3)) -gt "$prot_end" ]; then
+            relro_bad="$relro_bad; $1 at $(hex "$2"), $(($3)) bytes: in a writable LOAD, and"
+            relro_bad="$relro_bad with $((p / 1024)) KiB pages _start_pie makes only"
+            relro_bad="$relro_bad $(hex "$prot_start") to $(hex "$prot_end") read-only"
+            return 1
+        fi
+    done
+}
+
+# The rodata and relro rules, for an executable: each section of
+# $work/sections against the PT_LOAD that holds it, or, in a file without
+# section headers, the layout of lightc's scripts. One FAIL line a rule,
+# which names every section that breaks it.
+check_sections() {
+    rodata_bad= relro_bad=
+    if [ "$has_sections" = no ]; then
+        case " $loads " in
+            *:R\ *) ;;
+            *)
+                fail "rodata: no section headers to find .rodata by, and no PT_LOAD" \
+                    "that is only readable to hold it, as lightc's scripts give one"
+                ;;
+        esac
+        if [ "$what" = "static PIE" ]; then
+            if [ -z "$dynamic_vaddr" ]; then
+                fail "relro: a static PIE with no PT_DYNAMIC, which _start_pie relocates by"
+            elif ! relro_covers "the PT_DYNAMIC" "$dynamic_vaddr" "$dynamic_memsz"; then
+                fail "relro: no section headers, and the dynamic section is writable" \
+                    "from main on:${relro_bad#;}"
+            fi
+        fi
+        return 0
+    fi
+    while read -r rule name addr size; do
+        load_of "$addr"
+        [ -n "$load_flags" ] || continue
+        case $rule:$load_flags in
+            rodata:*E*)
+                rodata_bad="$rodata_bad, $name at $(hex "$addr") in the $(spaced "$load_flags") LOAD at $(hex "$load_vaddr")"
+                ;;
+            relro:*W*)
+                [ "$interp" = no ] || continue
+                if [ "$what" = executable ]; then
+                    relro_bad="$relro_bad; $name at $(hex "$addr"): in the $(spaced "$load_flags") LOAD"
+                    relro_bad="$relro_bad at $(hex "$load_vaddr"), and a static executable's _start makes no page read-only"
+                else
+                    relro_covers "$name" "$addr" "$size" || true
+                fi
+                ;;
+        esac
+    done < "$work/sections"
+    if [ -n "$rodata_bad" ]; then
+        fail "rodata: read-only data that could run as code:${rodata_bad#,}"
+    fi
+    if [ -n "$relro_bad" ]; then
+        fail "relro: words that hold addresses, writable from main on:${relro_bad#;}"
+    fi
 }
 
 : > "$work/files"
@@ -220,6 +417,15 @@ while IFS= read -r file; do
         continue
     fi
     awk "$PHDRS" "$work/readelf" > "$work/phdrs"
+    if ! "$READELF" -SW -- "$file" > "$work/readelf" 2> "$work/readelf.err"; then
+        echo "FAIL: $file: readelf: $READELF -SW failed:"
+        cat "$work/readelf.err"
+        failed_files=$((failed_files + 1))
+        continue
+    fi
+    awk "$SECTIONS" "$work/readelf" > "$work/sections"
+    has_sections=no
+    ! grep -q '^ *\[ *0\]' "$work/readelf" || has_sections=yes
 
     what=executable
     if [ "$type" = dyn ]; then
@@ -235,13 +441,27 @@ while IFS= read -r file; do
 
     bad=0
     stack=missing
-    text_loads= data_loads=
+    page_loads= loads= interp=no relro_vaddr= relro_memsz= dynamic_vaddr= dynamic_memsz=
     case $machine in
-        x86_64)  page=4096 page_kib=4 ;;
-        aarch64) page=65536 page_kib=64 ;;
-        *)       page= ;;
+        x86_64)  page=4096 page_kib=4 relro_page_sizes=4096 ;;
+        aarch64) page=65536 page_kib=64 relro_page_sizes="4096 16384 65536" ;;
+        *)       page= relro_page_sizes= ;;
     esac
-    while read -r ptype vaddr memsz flags; do
+    while read -r ptype vaddr memsz cflags flags; do
+        case $ptype in
+            LOAD)
+                loads="$loads $vaddr:$memsz:$cflags"
+                ;;
+            INTERP)
+                interp=yes
+                ;;
+            GNU_RELRO)
+                [ -n "$relro_vaddr" ] || relro_vaddr=$vaddr relro_memsz=$memsz
+                ;;
+            DYNAMIC)
+                [ -n "$dynamic_vaddr" ] || dynamic_vaddr=$vaddr dynamic_memsz=$memsz
+                ;;
+        esac
         case $ptype in
             GNU_STACK)
                 stack=$flags
@@ -262,9 +482,6 @@ while IFS= read -r file; do
             LOAD)
                 case $flags in
                     *W*E*) continue ;;
-                    *E*)   list=text ;;
-                    *W*)   list=data ;;
-                    *)     continue ;;
                 esac
                 [ -n "$page" ] || continue
                 # Pages the segment's memory touches, from vaddr to
@@ -279,11 +496,7 @@ while IFS= read -r file; do
                 esac
                 first=$((vaddr / page))
                 last=$(((vaddr + (memsz > 0 ? memsz - 1 : 0)) / page))
-                if [ "$list" = text ]; then
-                    text_loads="$text_loads $first:$last:$vaddr"
-                else
-                    data_loads="$data_loads $first:$last:$vaddr"
-                fi
+                page_loads="$page_loads $first:$last:$vaddr:$cflags"
                 ;;
         esac
     done < "$work/phdrs"
@@ -305,6 +518,7 @@ while IFS= read -r file; do
     if [ "$what" != "shared object" ]; then
         if [ -n "$page" ]; then
             check_pages
+            check_sections
         else
             fail "machine: no page size known for ELF machine $machine;" \
                 "this checks x86_64 and aarch64"
@@ -315,7 +529,11 @@ while IFS= read -r file; do
     fi
 
     if [ "$bad" -eq 0 ]; then
-        echo "ok: $file ($what, $machine)"
+        if [ "$has_sections" = yes ]; then
+            echo "ok: $file ($what, $machine)"
+        else
+            echo "ok: $file ($what, $machine, no section headers)"
+        fi
     else
         failed_files=$((failed_files + 1))
     fi

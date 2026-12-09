@@ -359,6 +359,7 @@ T lc_spinlock_release
 T lc_spinlock_release_quiet
 T lc_spinlock_try_acquire
 T lc_spinlock_wake
+T lc_start_refuse
 T lc_start_relocate
 T lc_start_standard_fds
 T lc_string_compare
