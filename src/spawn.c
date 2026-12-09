@@ -28,6 +28,10 @@
  *                       while it waits, write only locals on the child's
  *                       stack, and store one flag, ran_here, into the
  *                       context, below
+ *   lc_proc_open, lc_proc_open_root, lc_proc_open_at and lc_proc_check_fd
+ *                       src/proc_internal.h's, static inline: two opens,
+ *                       two fstatfs, into a struct on the child's stack,
+ *                       and a close
  *   the inline lc_kernel_* wrappers, and lc_syscall3 and lc_syscall4, of
  *   <lightc/syscall.h>
  *                       which make one system call each, through the
@@ -40,8 +44,11 @@
  *                       arguments
  *
  * None of them allocates, takes or waits for a lock, logs, or reads the
- * thread pointer, through which a stack protector would read its canary,
- * which the build has none of. So nothing the child does can hang on a
+ * thread pointer but for the stack protector's canary, which a frame with
+ * an array or a struct whose address is taken, as close_listed's and
+ * lc_proc_check_fd's, reads there on x86_64: the child runs on the
+ * caller's thread pointer and memory, so it reads the calling thread's
+ * canary, which nothing changes. So nothing the child does can hang on a
  * lock that a thread of the caller held at the clone, or change what such
  * a thread sees, but the flag.
  *
@@ -78,6 +85,7 @@
 #include <lightc/process.h>
 #include <lightc/syscall.h>
 #include "kernel.h"          /* CLONE_*, RLIMIT_NOFILE, SIGSTOP, struct linux_dirent64 */
+#include "proc_internal.h"   /* lc_proc_open */
 
 /*
  * The clone trampoline, in arch/<arch>/clone.S, as src/process.c declares
@@ -111,17 +119,17 @@ static bool keeps(const int32_t *keep, size_t count, uint32_t fd) {
 }
 
 /* Close fd, or with CLOSE_RANGE_CLOEXEC mark it close-on-exec: FD_CLOEXEC
- * is the one flag of an fd. An fd that is not open is no error. */
-static void act_on(uint32_t fd, uint32_t flags) {
+ * is the one flag of an fd. An fd that is not open is no error: the
+ * answer, -EBADF for one, is close_listed's to read. */
+static lc_sysret act_on(uint32_t fd, uint32_t flags) {
     if (flags & CLOSE_RANGE_CLOEXEC)
-        (void)lc_kernel_fcntl((int32_t)fd, F_SETFD, FD_CLOEXEC);
-    else
-        (void)lc_kernel_close_file((int32_t)fd);
+        return lc_kernel_fcntl((int32_t)fd, F_SETFD, FD_CLOEXEC);
+    return lc_kernel_close_file((int32_t)fd);
 }
 
-/* Where /proc cannot be opened: each fd from first to last that keep does
- * not list, one call each, up to the soft limit of RLIMIT_NOFILE, above
- * which no new fd is made. */
+/* Where /proc cannot be opened, or counts as not mounted: each fd from
+ * first to last that keep does not list, one call each, up to the soft
+ * limit of RLIMIT_NOFILE, above which no new fd is made. */
 static lc_sysret close_each(uint32_t first, uint32_t last, const int32_t *keep, size_t count,
                             uint32_t flags) {
     uint64_t limit[2] = { 0, 0 };   /* struct rlimit64: the soft limit, then the hard */
@@ -134,7 +142,7 @@ static lc_sysret close_each(uint32_t first, uint32_t last, const int32_t *keep, 
     return 0;
 }
 
-/* The fd an entry of /proc/self/fd names, or -1 for "." and "..". */
+/* The fd an entry of /proc/thread-self/fd names, or -1 for "." and "..". */
 static int64_t entry_fd(const char *name) {
     if (*name < '0' || *name > '9') return -1;
     int64_t fd = 0;
@@ -147,11 +155,31 @@ static int64_t entry_fd(const char *name) {
 
 /*
  * Where close_range is refused: each fd from first to last that keep does
- * not list, as /proc/self/fd lists them, but the directory's own. After a
- * read of entries that closed one, the listing starts again from the
- * first, as glibc's closefrom does: that it goes on by fd number, so that
- * a close does not move it, is how Linux lists it today, not a promise.
- * The second time it closes none, so it ends.
+ * not list, as /proc/thread-self/fd lists them, but the directory's own.
+ * That is the calling thread's own table, the one it shares with other
+ * threads, or the one CLOSE_RANGE_UNSHARE has just given it, where
+ * /proc/self/fd would list the table of the thread group's first thread.
+ *
+ * lc_proc_open opens it relative to a checked fd of /proc, as
+ * src/proc_internal.h says. A /proc that is not procfs, as a plain
+ * directory before procfs is mounted there, lists what its owner put in
+ * it, and one whose thread-self is a symlink into a procfs mounted
+ * elsewhere lists another task's table: neither is the caller's. Such a
+ * /proc counts as one that cannot be opened, and so does one whose
+ * fstatfs fails, or whose open fails for any reason, and close_each does
+ * the range instead.
+ *
+ * After a read of entries that released an fd, the listing starts again
+ * from the first, as glibc's closefrom does: that it goes on by fd number,
+ * so that a close does not move it, is how Linux lists it today, not a
+ * promise. Linux's close releases the fd on every answer but EBADF, EINTR
+ * and EIO among them, and EBADF, for an fd that another thread closed
+ * since the read, released none, so it starts no new pass. So each new
+ * pass follows an fd released, and once the range holds none to release,
+ * the next pass releases none, and it ends. A mark releases nothing, so
+ * with CLOSE_RANGE_CLOEXEC it reads the listing once. A seccomp filter
+ * that answers close with another errno and closes nothing is outside
+ * this, as <lightc/process.h> says: the listing would then go on.
  */
 static lc_sysret close_listed(uint32_t first, uint32_t last, const int32_t *keep, size_t count,
                               uint32_t flags) {
@@ -159,12 +187,12 @@ static lc_sysret close_listed(uint32_t first, uint32_t last, const int32_t *keep
         lc_sysret r = lc_kernel_unshare(CLONE_FILES);
         if (r < 0) return r;
     }
-    lc_sysret dir = lc_kernel_open_file("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    lc_sysret dir = lc_proc_open("thread-self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (dir < 0) return close_each(first, last, keep, count, flags);
     _Alignas(8) uint8_t entries[512];
     lc_sysret n;
     while ((n = lc_kernel_read_directory((int32_t)dir, entries, sizeof entries)) > 0) {
-        bool closed = false;
+        bool released = false;
         for (lc_sysret at = 0; at < n;) {
             const struct linux_dirent64 *e = (const struct linux_dirent64 *)(entries + at);
             at += e->d_reclen;
@@ -172,10 +200,10 @@ static lc_sysret close_listed(uint32_t first, uint32_t last, const int32_t *keep
             if (fd < 0 || fd == dir || (uint64_t)fd < first || (uint64_t)fd > last ||
                 keeps(keep, count, (uint32_t)fd))
                 continue;
-            act_on((uint32_t)fd, flags);
-            if (!(flags & CLOSE_RANGE_CLOEXEC)) closed = true;
+            lc_sysret r = act_on((uint32_t)fd, flags);
+            if (!(flags & CLOSE_RANGE_CLOEXEC) && r != -LC_ERR_BADF) released = true;
         }
-        if (closed) (void)lc_kernel_seek_position((int32_t)dir, 0, SEEK_SET);
+        if (released) (void)lc_kernel_seek_position((int32_t)dir, 0, SEEK_SET);
     }
     (void)lc_kernel_close_file((int32_t)dir);
     return n;
@@ -208,7 +236,7 @@ static bool refused(lc_sysret r, uint32_t flags) {
 
 /* Close, or mark, every fd from first to last that keep does not list:
  * close_range over each run of them between the listed ones, or where it
- * is refused, what /proc/self/fd lists. first is no higher than last, and
+ * is refused, what close_listed finds. first is no higher than last, and
  * flags has no flag but CLOSE_FLAGS. */
 static lc_sysret close_except(uint32_t first, uint32_t last, const int32_t *keep, size_t count,
                               uint32_t flags) {
@@ -239,8 +267,12 @@ lc_result lc_close_all_except(const int32_t *keep, size_t count, uint32_t flags)
 
 /* --- lc_process_spawn --- */
 
-/* The child's stack, above a guard page: what the child calls takes about
- * 1.2 KiB at -O0, the most in close_listed, with its buffer of entries. */
+/* The child's stack, above a guard page. What the child calls takes at
+ * most 1152 bytes at -O0 with GCC, on x86_64 and aarch64, and 1184 with
+ * clang on x86_64, as -fstack-usage counts the frames of its deepest chain:
+ * spawn_child, run_action, close_except, close_listed with its buffer of
+ * entries, then lc_proc_open, lc_proc_open_at, lc_proc_check_fd with its
+ * lc_statfs, and lc_kernel_fstatfs. Optimized builds take less. */
 #define SPAWN_STACK_SIZE  (32 * 1024)
 
 /* What the child reads, in the calling thread's frame, which does not

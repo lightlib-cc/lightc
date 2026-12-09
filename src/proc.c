@@ -4,13 +4,15 @@
  *
  * Neither function allocates or touches any state of lightc's: each works
  * on the caller's stack and buffer, so the child of a raw clone can call
- * it. lc_process_start_time opens, reads and closes one file.
+ * it. lc_process_start_time opens /proc and one file in it, checks that
+ * both are procfs's, reads the file and closes both.
  */
 #include <lightc/process.h>
 #include <lightc/parse.h>
 #include <lightc/path.h>
 #include <lightc/string.h>
 #include <lightc/syscall.h>
+#include "proc_internal.h"   /* lc_proc_open, lc_proc_stat_start_time, LC_PROC_STAT_BYTES */
 
 /* "/proc/" and then "self" for pid 0, or pid in decimal: 16 bytes at most,
  * "/proc/2147483647", and a NUL. pid is 0 or more. Returns the length. */
@@ -47,23 +49,9 @@ lc_result lc_proc_path(char *buf, size_t size, int32_t pid, const char *name) {
     return lc_ok((int64_t)length);
 }
 
-/*
- * The bytes of /proc/<pid>/stat that lc_process_start_time reads. Field 22
- * ends within the first 500 of the line whatever the process: before it
- * are the pid, of at most 7 digits, the name, of at most 63 bytes, in
- * parentheses, the state, of one letter, and 18 numbers of at most 20
- * characters each, and it is a number of at most 20 digits itself, each
- * field after a space.
- */
-#define STAT_BYTES 1024
-
-/*
- * Field 22 of the stat line text[0] to text[length - 1], which may be cut
- * short: the name ends at the line's last ')', and the fields after it are
- * one space apart, the first of them field 3. Each field before 22 has at
- * least one byte, and 22 ends at a space or a newline, within length.
- */
-static lc_result start_time_field(const char *text, size_t length) {
+/* src/proc_internal.h says what it parses: tests/test_time.c gives it
+ * lines that no procfs writes, which lc_process_start_time never reads. */
+lc_result lc_proc_stat_start_time(const char *text, size_t length) {
     size_t at = length;
     for (size_t i = 0; i < length; i++)
         if (text[i] == ')') at = i + 1;
@@ -86,11 +74,21 @@ lc_result lc_process_start_time(int32_t pid) {
     char path[32];
     lc_result p = lc_proc_path(path, sizeof path, pid, "stat");
     if (p.error) return lc_err(p.error);
-    lc_sysret fd = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    /* "<pid>/stat" or "self/stat", relative to a checked fd of /proc, and
+     * checked itself. A /proc that is not procfs, or a stat file that is
+     * not procfs's, holds what its owner wrote: such a /proc has no
+     * process pid, as one that is not mounted has none, and both give
+     * -LC_ERR_NOENT, as a pid with no directory does. O_NONBLOCK and
+     * O_NOCTTY change nothing of procfs's stat file, and make the open of
+     * a FIFO or a terminal mounted over it return at once, for the check
+     * to refuse, rather than wait for a writer or become the caller's
+     * terminal. */
+    const char *in_proc = path + sizeof "/proc/" - 1;
+    lc_sysret fd = lc_proc_open(in_proc, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
     if (fd < 0) return lc_err(fd == -LC_ERR_NOENT ? LC_ERR_SRCH : (int32_t)-fd);
-    char text[STAT_BYTES];
+    char text[LC_PROC_STAT_BYTES];
     lc_sysret n = lc_kernel_read_all((int32_t)fd, text, sizeof text);
     (void)lc_kernel_close_file((int32_t)fd);
     if (n < 0) return lc_err((int32_t)-n);   /* ESRCH, once the process is reaped, is LC_ERR_SRCH */
-    return start_time_field(text, (size_t)n);
+    return lc_proc_stat_start_time(text, (size_t)n);
 }

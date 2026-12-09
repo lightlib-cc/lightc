@@ -1,9 +1,12 @@
 /*
  * User-namespace id maps: lc_userns_set_maps's checks, then its writes to
- * /proc/PID/setgroups, gid_map and uid_map, each in one write(2).
+ * /proc/PID/setgroups, gid_map and uid_map, each in one write(2), once
+ * every file is open, relative to a checked fd of /proc, and found to be
+ * procfs's.
  */
 #include <lightc/userns.h>
 #include <lightc/syscall.h>
+#include "proc_internal.h"   /* lc_proc_open_root, lc_proc_open_at */
 
 /* The number of decimal digits of value, 1 to 10. */
 static size_t decimal_length(uint32_t value) {
@@ -65,12 +68,11 @@ static size_t map_text(char *text, const lc_id_range *ranges, size_t count) {
     return at;
 }
 
-/* "/proc/PID/NAME", or "/proc/self/NAME" for pid 0, into path, which holds
- * the longest: "/proc/2147483647/setgroups". */
+/* "PID/NAME", or "self/NAME" for pid 0, the path of a file in /proc, into
+ * path, which holds the longest: "2147483647/setgroups". */
 static void proc_path(char path[32], int32_t pid, const char *name) {
-    _Static_assert(sizeof "/proc/2147483647/setgroups" <= 32, "a path of /proc fits");
+    _Static_assert(sizeof "2147483647/setgroups" <= 32, "a path in /proc fits");
     size_t at = 0;
-    for (const char *s = "/proc/"; *s != '\0'; s++) path[at++] = *s;
     if (pid == 0) {
         for (const char *s = "self"; *s != '\0'; s++) path[at++] = *s;
     } else {
@@ -110,14 +112,30 @@ lc_result lc_userns_set_maps(int32_t pid, const lc_id_range *uids, size_t uid_co
     if (uids != NULL)
         files[count++] = (userns_file){ "uid_map", uids, uid_count, LC_USERNS_WROTE_UID_MAP, -1 };
 
-    /* Every open before any write, so that a file that cannot be opened
-     * leaves the target as it was. */
-    lc_sysret ret = 0;
-    for (size_t i = 0; i < count && ret >= 0; i++) {
-        char path[32];
-        proc_path(path, pid, files[i].name);
-        ret = lc_kernel_open_file(path, O_WRONLY | O_CLOEXEC, 0);
-        if (ret >= 0) files[i].fd = (int32_t)ret;
+    /* Every open, and its check, before any write, so that a file that
+     * cannot be opened, or is not procfs's, leaves the target as it was.
+     * /proc is opened once and checked, and each file relative to it, as
+     * src/proc_internal.h says, and checked too. A /proc that is not
+     * procfs, or one whose self or <pid> is a symlink into a procfs
+     * mounted elsewhere, names another process, or none: a file of the
+     * first takes a write and makes no map, and one through the second
+     * maps a namespace the caller did not name. Each gives -LC_ERR_NOENT,
+     * as a /proc that is not mounted does, and a check that cannot be
+     * made, as under a filter that refuses fstatfs, gives its error.
+     * O_NONBLOCK and O_NOCTTY change nothing of procfs's files, and make
+     * the open of a FIFO or a terminal mounted over one return at once,
+     * rather than wait for a reader or become the caller's terminal. */
+    lc_sysret ret = lc_proc_open_root();
+    if (ret >= 0) {
+        int32_t proc = (int32_t)ret;
+        for (size_t i = 0; i < count; i++) {
+            char path[32];
+            proc_path(path, pid, files[i].name);
+            ret = lc_proc_open_at(proc, path, O_WRONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+            if (ret < 0) break;
+            files[i].fd = (int32_t)ret;
+        }
+        (void)lc_kernel_close_file(proc);
     }
 
     int64_t wrote = 0;

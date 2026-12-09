@@ -143,3 +143,10 @@ SEC-fs-1                gating
 SEC-fs-4                gating
 SEC-loader-3            gating
 SEC-parsers-1           gating
+
+# S.8: the files of /proc that the closes, lc_process_start_time and
+# lc_userns_set_maps took as procfs's whatever was mounted there, and the
+# closes' listing of the leader's table for a thread's own
+SEC-startup-1           gating
+SEC-startup-2           gating
+SEC-fs-12               gating

@@ -1179,7 +1179,7 @@ static void test_close_all_except_keeps_exactly_the_list(void) {
 }
 
 /* Both, where a filter answers close_range with ENOSYS: what
- * /proc/self/fd lists. The spawn's LC_SPAWN_CLOSE_RANGE too, in its child,
+ * /proc/thread-self/fd lists. The spawn's LC_SPAWN_CLOSE_RANGE too, in its child,
  * which the filter holds as well: the child has only its three. */
 static void test_close_without_close_range(void) {
     REQUIRE_SECCOMP();
@@ -1238,9 +1238,9 @@ static void test_close_without_close_range_or_proc(void) {
 }
 
 /* Where close_range refuses CLOSE_RANGE_CLOEXEC with EINVAL, as Linux 5.10
- * does: the marks are made through /proc/self/fd, while a close, which
- * the kernel would take, gives EINVAL, as a filter that answers every
- * call so makes it. */
+ * does: the marks are made through /proc/thread-self/fd, while a close,
+ * which the kernel would take, gives EINVAL, as a filter that answers
+ * every call so makes it. */
 static void test_cloexec_without_close_range_cloexec(void) {
     REQUIRE_SECCOMP();
     TEST_REQUIRE(open_fds(20, 29, false));
@@ -1313,6 +1313,100 @@ static void test_close_under_fault_rules(void) {
     for (int32_t fd = 20; fd <= 29; fd++) TEST_ASSERT_EQ(is_open(fd), fd < 22 || fd > 25);
     lc_fault_reset();
 }
+
+/* Arm a rule that fails the calls of nr from the nth on with error, count
+ * of them, or every one for 0: its id, or -1. */
+static int64_t arm(int64_t nr, uint32_t nth, uint32_t count, int32_t error) {
+    lc_fault_rule rule = { .nr = nr, .nth = nth, .count = count, .error = error };
+    lc_result r = lc_fault_arm(&rule);
+    return r.error ? -1 : r.value;
+}
+
+/* Where close_range is refused and an fstatfs fails, as under a filter
+ * that refuses it, the listing is not trusted: lc_close_range and
+ * lc_close_all_except close, or mark, each fd below RLIMIT_NOFILE, one
+ * call each, and read no entry of the directory. Under a rule for every
+ * fstatfs the first, of /proc, fails; under a rule for the second alone,
+ * that of thread-self/fd. */
+static void test_close_where_fstatfs_fails(void) {
+    lc_fault_reset();
+    TEST_REQUIRE(open_fds(20, 29, false));
+    TEST_REQUIRE(arm(SYS_close_range, 1, 0, LC_ERR_NOSYS) >= 0);
+    int64_t fstatfs = arm(SYS_fstatfs, 1, 0, LC_ERR_PERM);
+    int64_t listing = arm(SYS_getdents64, 1, 0, LC_ERR_IO);
+    TEST_REQUIRE(fstatfs >= 0 && listing >= 0);
+    TEST_ASSERT_OK(lc_close_range(22, 25, 0));
+    for (int32_t fd = 20; fd <= 29; fd++) TEST_ASSERT_EQ(is_open(fd), fd < 22 || fd > 25);
+    const int32_t keep[] = { 0, 1, 2, 21 };
+    TEST_ASSERT_OK(lc_close_all_except(keep, 4, LC_CLOSE_RANGE_CLOEXEC));
+    for (int32_t fd = 20; fd <= 29; fd++)
+        if (fd < 22 || fd > 25) TEST_ASSERT_EQ(is_cloexec(fd), fd != 21);
+    TEST_ASSERT(!is_cloexec(1));
+    TEST_ASSERT_EQ(lc_fault_hits(fstatfs), 2u);   /* one for each call */
+    TEST_ASSERT_EQ(lc_fault_hits(listing), 0u);   /* no entry read */
+
+    lc_fault_reset();
+    TEST_REQUIRE(arm(SYS_close_range, 1, 0, LC_ERR_NOSYS) >= 0);
+    fstatfs = arm(SYS_fstatfs, 2, 1, LC_ERR_PERM);
+    listing = arm(SYS_getdents64, 1, 0, LC_ERR_IO);
+    TEST_REQUIRE(fstatfs >= 0 && listing >= 0);
+    TEST_ASSERT_OK(lc_close_range(26, 27, 0));
+    for (int32_t fd = 20; fd <= 29; fd++) TEST_ASSERT_EQ(is_open(fd), fd < 22 || fd > 27);
+    TEST_ASSERT_EQ(lc_fault_hits(fstatfs), 1u);
+    TEST_ASSERT_EQ(lc_fault_hits(listing), 0u);
+    lc_fault_reset();
+}
+
+/* Whether child pid ends within ms milliseconds, with *status its wait
+ * status; one still running then is killed with SIGKILL and reaped. */
+static bool ends_within(int32_t pid, int64_t ms, lc_wait_status *status) {
+    int64_t start = lc_time_start_timer();
+    for (;;) {
+        lc_result w = lc_process_wait_pid(pid, LC_WAIT_NOHANG, status);
+        if (w.error == 0 && w.value == pid) return true;
+        if (w.error != 0 || lc_time_elapsed_milliseconds(start) >= ms) break;
+        lc_time_sleep_milliseconds(10);
+    }
+    (void)lc_kernel_send_signal(pid, SIGKILL);
+    (void)lc_process_wait_pid(pid, 0, status);
+    return false;
+}
+
+/* A close that gives EBADF released no fd, so it starts no new read of the
+ * listing: with every close answered EBADF by a rule, and so none made,
+ * lc_close_range over fds that /proc/thread-self/fd goes on listing reads
+ * the listing once and returns, as for fds that another thread closed
+ * since the read. In a child, which the test waits for 2 s at most. A
+ * close answered EIO, after which Linux has released the fd, starts the
+ * listing again, which here finds the fd that the rule kept open, and
+ * closes it: the second close, as the first is of /proc's own fd, once
+ * thread-self/fd is open. */
+static void test_close_answered_ebadf_reads_the_listing_once(void) {
+    lc_fault_reset();
+    TEST_REQUIRE(open_fds(20, 29, false));
+    TEST_REQUIRE(arm(SYS_close_range, 1, 0, LC_ERR_NOSYS) >= 0);
+    TEST_REQUIRE(arm(SYS_close, 1, 0, LC_ERR_BADF) >= 0);
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) {
+        bool ok = lc_is_ok(lc_close_range(20, 29, 0));
+        lc_kernel_exit(ok && is_open(20) && is_open(29) ? 0 : 1);
+    }
+    lc_fault_reset();
+    TEST_REQUIRE(pid > 0);
+    lc_wait_status s = { 0 };
+    bool ended = ends_within((int32_t)pid, 2000, &s);
+    if (!ended) _test_print_text("    lc_close_range was still running after 2 s: killed\n");
+    TEST_ASSERT(ended);
+    TEST_ASSERT(s.state == LC_CHILD_EXITED && s.code == 0);
+
+    TEST_REQUIRE(arm(SYS_close_range, 1, 0, LC_ERR_NOSYS) >= 0);
+    int64_t eio = arm(SYS_close, 2, 1, LC_ERR_IO);
+    TEST_REQUIRE(eio >= 0);
+    TEST_ASSERT_OK(lc_close_range(25, 25, 0));
+    TEST_ASSERT_EQ(lc_fault_hits(eio), 1u);
+    TEST_ASSERT(!is_open(25) && is_open(24) && is_open(26));
+    lc_fault_reset();
+}
 #endif
 
 /* ===== main ===== */
@@ -1349,6 +1443,8 @@ int main(int argc, char **argv, char **envp) {
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_spawn_that_cannot_start);
     TEST_RUN(test_close_under_fault_rules);
+    TEST_RUN(test_close_where_fstatfs_fails);
+    TEST_RUN(test_close_answered_ebadf_reads_the_listing_once);
 #endif
     return test_main();
 }

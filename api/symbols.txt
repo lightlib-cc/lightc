@@ -267,6 +267,7 @@ T lc_print_string
 T lc_print_unsigned
 T lc_probe_kernel
 T lc_proc_path
+T lc_proc_stat_start_time
 T lc_process_spawn
 T lc_process_start_time
 T lc_process_wait

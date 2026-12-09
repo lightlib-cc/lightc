@@ -77,7 +77,7 @@
 #include <linux/in6.h>       /* struct sockaddr_in6 */
 #include <linux/io_uring.h>  /* struct io_uring_sqe, IORING_* */
 #include <linux/limits.h>    /* XATTR_NAME_MAX, XATTR_SIZE_MAX, XATTR_LIST_MAX */
-#include <linux/magic.h>     /* CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC */
+#include <linux/magic.h>     /* CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC */
 #include <linux/memfd.h>     /* MFD_* */
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
@@ -311,6 +311,10 @@ struct sockaddr {
      * lc_close_range use (<linux/sched.h>, <asm/resource.h>) */            \
     X(CLOSE_RANGE_UNSHARE) X(CLOSE_RANGE_CLOEXEC) X(CLONE_PIDFD)            \
     X(RLIMIT_NOFILE)                                                        \
+    /* src/kernel.h: procfs's magic number, which spawn.c, proc.c and       \
+     * userns.c check each fd they open under /proc for                     \
+     * (<linux/magic.h>) */                                                 \
+    X(PROC_SUPER_MAGIC)                                                     \
     X(ELFMAG1) X(ELFMAG2) X(ELFMAG3) X(ELFCLASS64) X(ELFDATA2LSB) X(ET_DYN) \
     X(EM_X86_64) X(EM_AARCH64) X(PT_NULL) X(PT_LOAD) X(PT_DYNAMIC) X(PF_X)  \
     X(PF_W) X(PF_R) X(DT_NULL) X(DT_NEEDED) X(DT_HASH) X(DT_STRTAB)         \
@@ -915,6 +919,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLOSE_RANGE_CLOEXEC
 #undef CLONE_PIDFD
 #undef RLIMIT_NOFILE
+#undef PROC_SUPER_MAGIC
 #undef SA_RESTORER
 #undef SA_SIGINFO
 #undef SIGPOLL

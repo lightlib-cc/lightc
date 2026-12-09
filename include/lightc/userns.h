@@ -66,8 +66,11 @@ typedef struct {
  *
  * pid is the target, as clone or fork returned it: a process whose own user
  * namespace is the one mapped. 0 is the caller itself, through /proc/self,
- * as after lc_kernel_unshare(CLONE_NEWUSER). /proc must be mounted, a proc
- * of the caller's pid namespace, which names the target by that pid.
+ * as after lc_kernel_unshare(CLONE_NEWUSER). A procfs must be mounted at
+ * /proc, a proc of the caller's pid namespace, which names the target by
+ * that pid. A /proc that is a plain directory, a symlink or of another
+ * filesystem, as a container's root holds before procfs is mounted on it,
+ * counts as not mounted, as below.
  *
  * uids and gids are the maps, uid_count and gid_count lines each. A map
  * given as NULL and 0 is not written, so a call may write the uid map
@@ -88,10 +91,20 @@ typedef struct {
  *   - a map whose text, each line in decimal "INSIDE OUTSIDE COUNT\n", is
  *     more than LC_USERNS_MAP_MAX_BYTES bytes.
  *
- * Then it opens each file it will write, without O_CREAT, so that a target
- * or a file that is not there, or that the caller may not open, stops the
- * call before any write: /proc/PID/setgroups when flags ask, gid_map when
- * gids is given, uid_map when uids is. Then it writes them in that order:
+ * Then it opens /proc itself, without following a symlink, and checks
+ * with one fstatfs that it is procfs. It opens each file it will write
+ * relative to that fd, without O_CREAT, so that the path resolves inside
+ * that procfs, and checks the file's fd too, against a mount over it: so
+ * neither a file of a plain directory at /proc, which takes a write and
+ * makes no map, nor one reached through a symlink self or PID there into
+ * a procfs mounted elsewhere, which is another process's, is written. A
+ * target or a file that is not there, that the caller may not open, or
+ * that is not procfs's stops the call before any write:
+ * /proc/PID/setgroups when flags ask, gid_map when gids is given, uid_map
+ * when uids is. The opens have O_NONBLOCK and O_NOCTTY, which change
+ * nothing of procfs's files, so that a FIFO or a terminal mounted over one
+ * gives its error, or fails the check, at once. Then it writes them in
+ * that order:
  * "deny" to setgroups, which the kernel takes only before the gid map; the
  * gid map; the uid map. Each map is one write(2), of all its lines. The
  * gid map comes before the uid map so that an unprivileged caller that
@@ -106,9 +119,14 @@ typedef struct {
  * gid map is. One that fails at the uid map leaves the gid map in place:
  * a call with gids NULL, gid_count 0 and flags 0 then writes the uid map
  * alone. The errors of the files, which the call returns as it stops,
- * with any other of open(2) and write(2), such as LC_ERR_MFILE:
+ * with any other of open(2), fstatfs(2) and write(2), such as
+ * LC_ERR_MFILE, or the errno a seccomp filter gives fstatfs, which leaves
+ * /proc or a file unchecked, and so nothing written:
  *
- *   LC_ERR_NOENT  no process pid, or no /proc.
+ *   LC_ERR_NOENT  no process pid, or a /proc that is not mounted or
+ *                 counts as not mounted, or a file that fstatfs finds is
+ *                 not procfs's; with value 0, as it comes before any
+ *                 write.
  *   LC_ERR_ACCES  a file the caller may not open: another user's process,
  *                 or setgroups without CAP_SYS_ADMIN over the target's
  *                 namespace.
@@ -117,7 +135,7 @@ typedef struct {
  *                 namespace nor its parent, or ids the caller may not map,
  *                 as said at the top.
  *
- * It keeps no state, and its only memory is about 4.4 KiB of the caller's
+ * It keeps no state, and its only memory is about 4.7 KiB of the caller's
  * stack, most of it a map's text, so the child of a raw clone and a
  * signal handler can call it. Two calls for one target at once each get
  * what the kernel gives them: it takes each map once.

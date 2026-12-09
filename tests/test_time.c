@@ -5,9 +5,13 @@
  *
  * Two tests need a user namespace, and skip where none can be made, as
  * under qemu-user: one sets a time namespace's offsets, to see the boot
- * clock run ahead of the monotonic one by a known amount, and one mounts a
- * tmpfs on /proc in a sandbox of tests/sandbox.h, to give
- * lc_process_start_time stat lines that the kernel never writes.
+ * clock run ahead of the monotonic one by a known amount, and one mounts
+ * files of a tmpfs over the caller's stat file, then a tmpfs on /proc, in
+ * a sandbox of tests/sandbox.h: lc_process_start_time refuses each stat
+ * file, as none is procfs's. A third reads the caller's own start time,
+ * and skips where the caller's stat file, as the call reaches it, is not
+ * procfs's. The stat lines that the kernel never writes go to the parse
+ * of src/proc_internal.h, which the call makes of what it read.
  */
 
 #include "sandbox.h"
@@ -15,6 +19,7 @@
 #include <lightc/process.h>
 #include <lightc/syscall.h>   /* LC_CLOCK_* */
 #include <lightc/time.h>
+#include "../src/proc_internal.h"   /* lc_proc_stat_start_time, LC_PROC_STAT_BYTES, PROC_SUPER_MAGIC */
 #ifdef LC_FAULTINJECT
 #include <lightc/fault.h>
 #endif
@@ -369,13 +374,13 @@ static bool holds(const char *text, size_t length, const char *needle) {
  * numbers that a parse from the first ')' would take for fields, a newline,
  * and a ')' at the end. Its start time is read from outside while it waits:
  * a time of the boot clock between the parent's readings of it before the
- * fork and after the read, in clock ticks, and no earlier than the
- * parent's own start time.
+ * fork and after the read, in clock ticks, so no earlier than the parent's
+ * own start time. The parent's own is not read here: an emulator, as
+ * qemu-user, may fill the caller's stat file itself, and leaves the
+ * child's to procfs.
  */
 static void test_start_time_of_a_child_named_with_parens(void) {
     static const char *const names[] = { "a) (b) 1 2 3 (c", ") (\n) (", "x)" };
-    lc_result own = lc_process_start_time(0);
-    TEST_REQUIRE_EQ(own.error, 0);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         int32_t ready[2], hold[2];
         TEST_REQUIRE_EQ(lc_kernel_create_pipe(ready, O_CLOEXEC), 0);
@@ -417,13 +422,42 @@ static void test_start_time_of_a_child_named_with_parens(void) {
         TEST_ASSERT_EQ(started.error, 0);
         TEST_ASSERT(started.value >= ticks_of(boot_before));
         TEST_ASSERT(started.value <= ticks_of(boot_after));
-        TEST_ASSERT(started.value >= own.value);
     }
 }
 
+/* Whether fd is of procfs, as one fstatfs of it tells. */
+static bool is_procfs(lc_sysret fd) {
+    lc_statfs info;
+    return fd >= 0 && lc_kernel_fstatfs((int32_t)fd, &info) == 0 && info.type == PROC_SUPER_MAGIC;
+}
+
+/* Whether the caller's stat file is procfs's as lc_process_start_time
+ * reaches it: "self/stat" relative to an fd of /proc that is procfs's.
+ * An emulator that puts a file of its own in its place may do so only
+ * for the path "/proc/self/stat". */
+static bool own_stat_is_procfs(void) {
+    lc_sysret proc = lc_kernel_open_file("/proc", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, 0);
+    if (!is_procfs(proc)) {
+        if (proc >= 0) (void)lc_kernel_close_file((int32_t)proc);
+        return false;
+    }
+    lc_sysret fd = lc_kernel_open_file_at((int32_t)proc, "self/stat", O_RDONLY | O_CLOEXEC, 0);
+    (void)lc_kernel_close_file((int32_t)proc);
+    bool procfs = is_procfs(fd);
+    if (fd >= 0) (void)lc_kernel_close_file((int32_t)fd);
+    return procfs;
+}
+
 /* Pid 0 is the caller, as is its own pid where /proc is of its pid
- * namespace; it started before now. */
+ * namespace; it started before now. Where the caller's stat file is not
+ * procfs's, as where /proc is not procfs or an emulator fills the file,
+ * the call gives LC_ERR_SRCH for pid 0, and the test skips. */
 static void test_start_time_of_the_caller(void) {
+    if (!own_stat_is_procfs()) {
+        TEST_ASSERT_EQ(lc_process_start_time(0).error, LC_ERR_SRCH);
+        TEST_SKIP("the caller's stat file in the procfs at /proc is not procfs's here: "
+                  "lc_process_start_time(0) gives LC_ERR_SRCH");
+    }
     lc_result self = lc_process_start_time(0);
     lc_result by_pid = lc_process_start_time(lc_kernel_get_process_id());
     TEST_REQUIRE_EQ(self.error, 0);
@@ -458,7 +492,7 @@ static void test_start_time_of_a_zombie_and_of_a_process_gone(void) {
     TEST_ASSERT_EQ(lc_process_start_time(INT32_MIN).error, LC_ERR_INVAL);
 }
 
-/* --- Stat lines the kernel never writes, in a sandbox --- */
+/* --- Stat lines the kernel never writes --- */
 
 /* Fields 4 to 21, each after a space: 18 numbers. */
 #define FIELDS_4_TO_21 " 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18"
@@ -499,21 +533,6 @@ static const struct {
     { "", LC_ERR_BADMSG, 0 },
 };
 
-/* Make /proc/<pid>/stat a file of the length bytes of text, where /proc
- * is a tmpfs. */
-static bool fake_stat(int32_t pid, const char *text, size_t length) {
-    char directory[32], path[48];
-    if (lc_proc_path(directory, sizeof directory, pid, NULL).error) return false;
-    if (lc_proc_path(path, sizeof path, pid, "stat").error) return false;
-    lc_sysret r = lc_kernel_mkdirat(AT_FDCWD, directory, 0755);
-    if (r < 0 && r != -LC_ERR_EXIST) return false;
-    lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (fd < 0) return false;
-    bool written = lc_kernel_write_all((int32_t)fd, text, length) == (lc_sysret)length;
-    (void)lc_kernel_close_file((int32_t)fd);
-    return written;
-}
-
 /* A line of 9 (<name_length a's>) S, fields 4 to 21 and " 4321 23\n", in
  * line: its length. */
 static size_t long_line(char *line, size_t name_length) {
@@ -524,50 +543,112 @@ static size_t long_line(char *line, size_t name_length) {
     return n;
 }
 
-static void fake_stat_lines_body(void *arg) {
-    (void)arg;
-    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/proc", "tmpfs", 0, NULL), 0);
-
+/* The parse that lc_process_start_time makes of the bytes it read, given
+ * the stat lines above, which no procfs writes, so the call never reads
+ * one: each line is parsed as the comment above it says, and no byte past
+ * those given. Each line is given with " 23\n" after its end, which a parse
+ * that read on would take for the end of its field 22. */
+static void test_start_time_parses_after_the_last_paren(void) {
+    static char text[1200];
     for (size_t i = 0; i < sizeof stat_lines / sizeof stat_lines[0]; i++) {
-        int32_t pid = 100 + (int32_t)i;
-        TEST_REQUIRE(fake_stat(pid, stat_lines[i].line, lc_string_length(stat_lines[i].line)));
-        lc_result r = lc_process_start_time(pid);
+        size_t length = lc_string_length(stat_lines[i].line);
+        lc_bytes_copy(text, stat_lines[i].line, length);
+        lc_bytes_copy(text + length, " 23\n", 4);
+        lc_result r = lc_proc_stat_start_time(text, length);
         if (r.error != stat_lines[i].error || r.value != stat_lines[i].value)
-            lc_print_line(1, stat_lines[i].line, lc_string_length(stat_lines[i].line));
+            lc_print_line(1, stat_lines[i].line, length);
         TEST_ASSERT_EQ(r.error, stat_lines[i].error);
         TEST_ASSERT_EQ(r.value, stat_lines[i].value);
     }
 
-    /* It reads 1024 bytes. A name of 1100 bytes leaves no ')' in them. With
-     * a name of 968, the space after field 22 is byte 1025, which is not
-     * read, so its last digit could be followed by more; with one of 967,
-     * that space is byte 1024, the last read. */
-    static char line[1200];
-    TEST_REQUIRE(fake_stat(200, line, long_line(line, 1100)));
-    TEST_ASSERT_EQ(lc_process_start_time(200).error, LC_ERR_BADMSG);
-    size_t length = long_line(line, 968);
+    /* The call reads LC_PROC_STAT_BYTES, 1024. A name of 1100 bytes leaves
+     * no ')' in them. With a name of 968, the space after field 22 is byte
+     * 1025, which is not read, so its last digit could be followed by
+     * more; with one of 967, that space is byte 1024, the last read. */
+    TEST_REQUIRE_EQ((size_t)LC_PROC_STAT_BYTES, (size_t)1024);
+    (void)long_line(text, 1100);
+    TEST_ASSERT_EQ(lc_proc_stat_start_time(text, LC_PROC_STAT_BYTES).error, LC_ERR_BADMSG);
+    size_t length = long_line(text, 968);
     TEST_REQUIRE_EQ(length - lc_string_length(" 23\n"), (size_t)1024);   /* the offset of the space */
-    TEST_REQUIRE(fake_stat(201, line, length));
-    TEST_ASSERT_EQ(lc_process_start_time(201).error, LC_ERR_BADMSG);
-    TEST_REQUIRE(fake_stat(202, line, long_line(line, 967)));
-    lc_result r = lc_process_start_time(202);
+    lc_result r = lc_proc_stat_start_time(text, LC_PROC_STAT_BYTES);
+    TEST_ASSERT_EQ(r.error, LC_ERR_BADMSG);
+    TEST_ASSERT_EQ(r.value, 0);
+    (void)long_line(text, 967);
+    r = lc_proc_stat_start_time(text, LC_PROC_STAT_BYTES);
     TEST_ASSERT_EQ(r.error, 0);
     TEST_ASSERT_EQ(r.value, 4321);
-
-    /* Pid 0 reads /proc/self/stat; a pid with no directory is gone. */
-    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, "/proc/self", 0755), 0);
-    TEST_REQUIRE(fake_stat(0, stat_lines[0].line, lc_string_length(stat_lines[0].line)));
-    r = lc_process_start_time(0);
-    TEST_ASSERT_EQ(r.error, 0);
-    TEST_ASSERT_EQ(r.value, 4321);
-    TEST_ASSERT_EQ(lc_process_start_time(300).error, LC_ERR_SRCH);
 }
 
-/* lc_process_start_time on the stat lines above, in a sandbox with a tmpfs
- * on /proc: each line is parsed as the comment above it says, and no byte
- * past those read. */
-static void test_start_time_parses_after_the_last_paren(void) {
-    SANDBOX_RUN(fake_stat_lines_body, NULL, SANDBOX_DENY_SETGROUPS);
+/* --- Stat files that are not procfs's, in a sandbox --- */
+
+/* Make path a file of the length bytes of text. */
+static bool write_file(const char *path, const char *text, size_t length) {
+    lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    bool written = lc_kernel_write_all((int32_t)fd, text, length) == (lc_sysret)length;
+    (void)lc_kernel_close_file((int32_t)fd);
+    return written;
+}
+
+/* Make /proc/<pid>/stat a file of the length bytes of text, where /proc
+ * is a tmpfs. */
+static bool fake_stat(int32_t pid, const char *text, size_t length) {
+    char directory[32], path[48];
+    if (lc_proc_path(directory, sizeof directory, pid, NULL).error) return false;
+    if (lc_proc_path(path, sizeof path, pid, "stat").error) return false;
+    lc_sysret r = lc_kernel_mkdirat(AT_FDCWD, directory, 0755);
+    if (r < 0 && r != -LC_ERR_EXIST) return false;
+    return write_file(path, text, length);
+}
+
+/* lc_process_start_time(pid) gives LC_ERR_SRCH, value 0, and leaves the
+ * lowest fd, free_fd, free. */
+static void no_such_process(int32_t pid, lc_sysret free_fd) {
+    lc_result r = lc_process_start_time(pid);
+    TEST_ASSERT_EQ(r.error, LC_ERR_SRCH);
+    TEST_ASSERT_EQ(r.value, 0);
+    lc_sysret again = lc_kernel_open_file("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_ASSERT_EQ(again, free_fd);   /* the lowest fd is free again */
+    (void)lc_kernel_close_file((int32_t)again);
+}
+
+static void stat_files_not_of_procfs_body(void *arg) {
+    (void)arg;
+    const char *line = stat_lines[0].line;
+    lc_sysret probe = lc_kernel_open_file("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(probe >= 0);
+    (void)lc_kernel_close_file((int32_t)probe);
+
+    /* 1. Over the stat file of the procfs at /proc, which the sandbox
+     * shares with its parent: a regular file of a tmpfs, then a FIFO. */
+    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/tmp", "tmpfs", 0, NULL), 0);
+    TEST_REQUIRE(write_file("/tmp/stat", line, lc_string_length(line)));
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(AT_FDCWD, "/tmp/fifo", S_IFIFO | 0600, 0), 0);
+    TEST_REQUIRE_EQ(lc_kernel_mount("/tmp/stat", "/proc/self/stat", NULL, MS_BIND, NULL), 0);
+    no_such_process(0, probe);
+    TEST_REQUIRE_EQ(lc_kernel_mount("/tmp/fifo", "/proc/self/stat", NULL, MS_BIND, NULL), 0);
+    no_such_process(0, probe);
+
+    /* 2. A tmpfs on /proc. */
+    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/proc", "tmpfs", 0, NULL), 0);
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, "/proc/self", 0755), 0);
+    TEST_REQUIRE(fake_stat(0, line, lc_string_length(line)));
+    TEST_REQUIRE(fake_stat(100, line, lc_string_length(line)));
+    static const int32_t pids[] = { 0, 100, 300 };
+    for (size_t i = 0; i < sizeof pids / sizeof pids[0]; i++) no_such_process(pids[i], probe);
+}
+
+/* In a sandbox of tests/sandbox.h, which shares the procfs at /proc with
+ * its parent: first a regular file of a tmpfs that holds a stat line of
+ * start time 4321, then a FIFO, which no process writes, is mounted over
+ * /proc/self/stat; then a tmpfs goes on /proc, as a container's root holds
+ * before procfs is mounted on it, with /proc/self/stat and /proc/100/stat
+ * regular files that hold that line. lc_process_start_time gives
+ * LC_ERR_SRCH, value 0, for each, as for pid 300, which has no directory,
+ * and leaves no fd open: it reads no line that procfs did not write, and
+ * the open of the FIFO returns at once. */
+static void test_start_time_of_a_stat_file_not_of_procfs(void) {
+    SANDBOX_RUN(stat_files_not_of_procfs_body, NULL, SANDBOX_DENY_SETGROUPS);
 }
 
 #ifdef LC_FAULTINJECT
@@ -578,29 +659,66 @@ static int64_t fail_call(int64_t nr, uint32_t nth, int32_t error) {
     return r.error ? -1 : r.value;
 }
 
-/* The open's ENOENT and the read's ESRCH, which /proc gives for a process
- * that is gone before the open or between it and the read, are both
- * LC_ERR_SRCH; the other errors of either come back as they are, and the
- * fd is closed after a read that failed. */
+/* The first open is of /proc: its ENOENT, ENOTDIR and ELOOP, for a /proc
+ * that is not there, not a directory or a symlink, are LC_ERR_SRCH, as
+ * for a /proc that is not mounted. The second is of the stat file: its
+ * ENOENT and the read's ESRCH, which /proc gives for a process that is
+ * gone before the open or between it and the read, are both LC_ERR_SRCH.
+ * The other errors of each come back as they are, and every fd is closed,
+ * after any call that failed. */
 static void test_start_time_errors_of_its_calls(void) {
-    static const struct { int64_t nr; int32_t error; int32_t expected; } steps[] = {
-        { SYS_openat, LC_ERR_NOENT, LC_ERR_SRCH },
-        { SYS_openat, LC_ERR_ACCES, LC_ERR_ACCES },
-        { SYS_openat, LC_ERR_MFILE, LC_ERR_MFILE },
-        { SYS_read, LC_ERR_SRCH, LC_ERR_SRCH },
-        { SYS_read, LC_ERR_IO, LC_ERR_IO },
+    static const struct { int64_t nr; uint32_t nth; int32_t error; int32_t expected; } steps[] = {
+        { SYS_openat, 1, LC_ERR_NOENT, LC_ERR_SRCH },
+        { SYS_openat, 1, LC_ERR_NOTDIR, LC_ERR_SRCH },
+        { SYS_openat, 1, LC_ERR_LOOP, LC_ERR_SRCH },
+        { SYS_openat, 1, LC_ERR_ACCES, LC_ERR_ACCES },
+        { SYS_openat, 1, LC_ERR_MFILE, LC_ERR_MFILE },
+        { SYS_openat, 1, LC_ERR_NOMEM, LC_ERR_NOMEM },
+        { SYS_openat, 2, LC_ERR_NOENT, LC_ERR_SRCH },
+        { SYS_openat, 2, LC_ERR_ACCES, LC_ERR_ACCES },
+        { SYS_openat, 2, LC_ERR_MFILE, LC_ERR_MFILE },
+        { SYS_read, 1, LC_ERR_SRCH, LC_ERR_SRCH },
+        { SYS_read, 1, LC_ERR_IO, LC_ERR_IO },
     };
     lc_sysret probe = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
     TEST_REQUIRE(probe >= 0);
     (void)lc_kernel_close_file((int32_t)probe);
     for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
         lc_fault_reset();
-        int64_t rule = fail_call(steps[i].nr, 1, steps[i].error);
+        int64_t rule = fail_call(steps[i].nr, steps[i].nth, steps[i].error);
         TEST_REQUIRE(rule >= 0);
         lc_result r = lc_process_start_time(0);
         TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
         lc_fault_reset();
         TEST_ASSERT_EQ(r.error, steps[i].expected);
+        TEST_ASSERT_EQ(r.value, 0);
+        lc_sysret again = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+        TEST_ASSERT_EQ(again, probe);   /* the lowest fd is free again */
+        (void)lc_kernel_close_file((int32_t)again);
+    }
+}
+
+/* Where the fstatfs of /proc, the first, or of the stat file, the second,
+ * fails, as under a seccomp filter that refuses it, the call reads
+ * nothing it could not check: it gives that error, with value 0, makes no
+ * read, and closes every fd. */
+static void test_start_time_where_fstatfs_fails(void) {
+    static const int32_t errors[] = { LC_ERR_PERM, LC_ERR_NOSYS, LC_ERR_ACCES };
+    lc_sysret probe = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    TEST_REQUIRE(probe >= 0);
+    (void)lc_kernel_close_file((int32_t)probe);
+    for (size_t i = 0; i < 2 * (sizeof errors / sizeof errors[0]); i++) {
+        lc_fault_reset();
+        int64_t rule = fail_call(SYS_fstatfs, 1 + (uint32_t)(i % 2), errors[i / 2]);
+        lc_fault_rule every_read = { .nr = SYS_read, .nth = 1, .count = 0, .error = LC_ERR_IO };
+        lc_result reads = lc_fault_arm(&every_read);
+        TEST_REQUIRE(rule >= 0 && reads.error == 0);
+        lc_result r = lc_process_start_time(0);
+        uint64_t fstatfs_hits = lc_fault_hits(rule), read_hits = lc_fault_hits(reads.value);
+        lc_fault_reset();
+        TEST_ASSERT_EQ(fstatfs_hits, 1);
+        TEST_ASSERT_EQ(read_hits, 0);
+        TEST_ASSERT_EQ(r.error, errors[i / 2]);
         TEST_ASSERT_EQ(r.value, 0);
         lc_sysret again = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
         TEST_ASSERT_EQ(again, probe);   /* the lowest fd is free again */
@@ -648,8 +766,10 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_start_time_of_the_caller);
     TEST_RUN(test_start_time_of_a_zombie_and_of_a_process_gone);
     TEST_RUN(test_start_time_parses_after_the_last_paren);
+    TEST_RUN(test_start_time_of_a_stat_file_not_of_procfs);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_start_time_errors_of_its_calls);
+    TEST_RUN(test_start_time_where_fstatfs_fails);
 #endif
 
     return test_main();
