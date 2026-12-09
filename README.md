@@ -6,7 +6,7 @@ Targets x86_64 and aarch64. Built with `./configure tiny`, the hello-world examp
 
 **Documentation:** [lightc.lightlib.cc](https://lightc.lightlib.cc/) has the API reference and pages on the core and its conventions, the contracts, the heap, threads, coroutines and async I/O, and guides to migrating to each release since 0.1.1. The pages are this repository's `docs/` directory, published from `main`.
 
-`AGENTS.md` is the short guide to working on lightc or building on it, and `api/index.md` lists every public function.
+`skills/lightc/SKILL.md` is the guide for an AI agent that builds a program on lightc, an agent skill: `ninja install` puts it in `share/lightc/skills/lightc/` with this release's API, where `pkg-config --variable=skilldir lightc` finds it, and a project points its agent at it. `CONTRIBUTING.md` is the short guide to changing lightc, and `api/index.md` lists every public function.
 
 ## Building
 

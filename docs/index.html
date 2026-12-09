@@ -153,7 +153,7 @@ gcc -ffreestanding -fPIE -nostdlib -nostartfiles -Iinclude \
 
 Neither names a stack protector flag, so the compiler's default holds: with most distributions' GCC, `-fstack-protector-strong`, which instruments `main` here for its array. lightc is built with it too, and seeds its canary from `AT_RANDOM` before `main` ([The stack protector](guide.html#stack-protector)).
 
-`ninja install` puts the library, the headers, `lightc.pc` and the four linker scripts (in `lib/lightc/`) under `/usr/local`, below `$DESTDIR` if set. pkg-config then gives the same flags, with `-mno-outline-atomics` added on aarch64:
+`ninja install` puts the library, the headers, `lightc.pc`, the four linker scripts (in `lib/lightc/`) and the skill, the guide for an AI agent that builds a program on lightc with this release's API (in `share/lightc/skills/lightc/`, which `pkg-config --variable=skilldir lightc` gives), under `/usr/local`, below `$DESTDIR` if set. pkg-config then gives the same flags, with `-mno-outline-atomics` added on aarch64:
 
 ```sh
 gcc $(pkg-config --cflags lightc) hello.c $(pkg-config --libs lightc) -o hello

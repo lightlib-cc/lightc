@@ -12,6 +12,11 @@ ldscript_tiny_pie=${libdir}/lightc/lightc-tiny-pie.ld
 # found before the compiler's own include directory in either order of the
 # flags, also under -nostdinc -isystem $(cc -print-file-name=include).
 compatdir=${includedir}/lightc/compat
+# The skill: the guide for an AI agent that builds a program on lightc,
+# SKILL.md, with this release's API in reference/. An agent finds it with
+# pkg-config --variable=skilldir lightc, or a project links it into its
+# agent's skills.
+skilldir=${prefix}/share/lightc/skills/lightc
 # The flags of each kind of program. libs_nopie links a static executable
 # at a fixed address. libs_pie links a static PIE (-static-pie), which the
 # kernel loads at a random base and which enters at _start_pie: that

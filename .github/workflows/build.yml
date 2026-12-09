@@ -905,13 +905,15 @@ jobs:
         run: |
           ./configure
           ninja api-check
-      # AGENTS.md tells people and agents how to work on lightc: a path,
-      # ninja target, configure mode, function or macro it names that no
-      # longer exists fails this step, which reads api/decls.txt for the
+      # skills/lightc/SKILL.md tells an AI agent how to build a program on
+      # lightc, and CONTRIBUTING.md tells people and agents how to change
+      # it: a path, header, ninja target, configure mode, function or macro
+      # either names that no longer exists, or a skill frontmatter that is
+      # not valid, fails this step, which reads api/decls.txt for the
       # functions.
-      - name: Check that AGENTS.md names only what exists
+      - name: Check that the skill and CONTRIBUTING.md name only what exists
         if: ${{ !cancelled() }}
-        run: sh ci/agents-check.sh
+        run: sh ci/names-check.sh
 
   pkg-config-consumer:
     name: pkg-config consumer (install + link)

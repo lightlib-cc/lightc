@@ -1510,6 +1510,45 @@ status=0
     fail "the static PIE with pointers under a filter of execve, write and exit_group ended with status $status, not 159 (SIGSYS): has the mprotect of its RELRO gone?"
 echo "ok: the static PIE with pointers applies its relocations with no system call, and makes its RELRO read-only with one mprotect"
 
+# --- The skill: installed with this release's API, and its program runs ---
+
+# skilldir names the skill, the guide for an AI agent that builds on
+# lightc: SKILL.md, and in reference/ copies of this tree's api/index.md,
+# features.txt and syscalls.tsv, regular files where the tree has links.
+# The first C block of SKILL.md, its first program, is built from the
+# installed copy with the Cflags and Libs and -Wall -Wextra -Werror, and
+# run, so the guide's example is a program that works.
+skilldir=$(pkg-config --define-variable=prefix="$prefix" --variable=skilldir lightc)
+[ -n "$skilldir" ] || fail "lightc.pc has no skilldir"
+[ -f "$skilldir/SKILL.md" ] || fail "no SKILL.md in skilldir, $skilldir"
+for ref in index.md features.txt syscalls.tsv; do
+    [ -f "$skilldir/reference/$ref" ] && [ ! -L "$skilldir/reference/$ref" ] ||
+        fail "the skill's reference/$ref is not a regular file"
+    cmp -s "$skilldir/reference/$ref" "api/$ref" ||
+        fail "the skill's reference/$ref is not this tree's api/$ref"
+done
+awk '/^```c$/ { on = 1; next } on && /^```/ { exit } on' "$skilldir/SKILL.md" > "$work/skill.c"
+[ -s "$work/skill.c" ] || fail "SKILL.md has no C block"
+$CC $cstd -Wall -Wextra -Werror $cflags "$work/skill.c" $libs -o "$work/skill" ||
+    fail "the first program of SKILL.md did not build"
+printf 'one\ntwo\nthree\n' > "$work/three-lines"
+out=$("$work/skill" "$work/three-lines") || fail "the first program of SKILL.md failed on a file of three lines"
+[ "$out" = "$work/three-lines: 3 lines" ] || fail "the first program of SKILL.md printed '$out'"
+status=0
+"$work/skill" 2> /dev/null || status=$?
+[ "$status" -eq 2 ] || fail "the first program of SKILL.md, given no file, exited with $status, not 2"
+status=0
+"$work/skill" "$work/no-such-file" 2> "$work/skill.err" || status=$?
+[ "$status" -eq 1 ] && grep -q 'ENOENT' "$work/skill.err" ||
+    fail "the first program of SKILL.md, given a missing file, exited with $status and printed '$(cat "$work/skill.err")'"
+# The skill names the variable that --libs gives in this release, which
+# configure's PIE_DEFAULT picks: when that changes, so must the skill.
+kind=$(sed -n 's/^Libs: \${\(libs_[a-z]*\)}$/\1/p' "$pc")
+[ -n "$kind" ] || fail "lightc.pc's Libs is not one of its libs_ variables"
+grep -q -F "In this release \`--libs\` gives \`$kind\`" "$skilldir/SKILL.md" ||
+    fail "SKILL.md does not say that --libs gives $kind, as this lightc.pc does"
+echo "ok: the skill is installed in $skilldir with this release's API, says --libs gives $kind, and its first program builds and runs"
+
 # --- The intrinsics headers under -nostdinc, with lightc's <mm_malloc.h> ---
 
 # GCC's <xmmintrin.h>, which <immintrin.h> includes, includes <mm_malloc.h>,

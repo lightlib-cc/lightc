@@ -1538,6 +1538,11 @@ prefix = /usr/local
 # lightc.pc's flags finds it, as no compiler searches there on its own; and
 # the tree's own builds, which pass -Iinclude, find none of it as
 # <mm_malloc.h>.
+# The skill, skills/lightc/SKILL.md, the guide for an AI agent that builds
+# a program on lightc, goes to share/lightc/skills/lightc/ with this
+# release's api/index.md, features.txt and syscalls.tsv in its reference/,
+# copies where the tree has links, so that an agent reads the API of the
+# lightc it builds against. lightc.pc's skilldir names the directory.
 rule install_cmd
   command = mkdir -p \$\${DESTDIR}\$prefix/lib \$\${DESTDIR}\$prefix/include && \$
     cp \$builddir/liblightc.a \$\${DESTDIR}\$prefix/lib/ && \$
@@ -1546,6 +1551,9 @@ rule install_cmd
     cp -r include/lightc include/lightdata include/lightio \$\${DESTDIR}\$prefix/include/ && \$
     cp -r include/compat \$\${DESTDIR}\$prefix/include/lightc/ && \$
     ${CONFIG_H_PRINTF} > \$\${DESTDIR}\$prefix/include/lightc/config.h && \$
+    mkdir -p \$\${DESTDIR}\$prefix/share/lightc/skills/lightc/reference && \$
+    cp skills/lightc/SKILL.md \$\${DESTDIR}\$prefix/share/lightc/skills/lightc/ && \$
+    cp api/index.md api/features.txt api/syscalls.tsv \$\${DESTDIR}\$prefix/share/lightc/skills/lightc/reference/ && \$
     mkdir -p \$\${DESTDIR}\$prefix/lib/pkgconfig && \$
     sed -e "s|@PREFIX@|\$prefix|g" -e "s|@VERSION@|${VERSION}|" -e "s| *@ARCH_CFLAGS@|${ARCH_FLAGS:+ ${ARCH_FLAGS}}|" -e "s|@LIBS_KIND@|${PC_LIBS_KIND}|" lightc.pc.in > \$\${DESTDIR}\$prefix/lib/pkgconfig/lightc.pc
   description = Installing to \$prefix
