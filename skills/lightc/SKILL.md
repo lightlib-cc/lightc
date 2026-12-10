@@ -58,6 +58,8 @@ int main(int argc, char **argv, char **envp) {
 
 `lc_file_read_all` reads whatever its path names, as a command-line tool should: a FIFO, `/dev/stdin` or `<(cmd)` too, and `/dev/zero` until memory runs out. A file in a tree that someone else can write, as a container's root, an upload directory or a plugin directory, is read with `lc_file_read_all_at` instead, which reads a regular file only, up to the bound it is given, and with `LC_FILE_READ_IN_ROOT` only inside that root.
 
+A path in a container's root that `lc_path_join(rootfs, dest)` joins stays in the root as text only: used by name, it follows the root's symlinks out of it. Give the call the root's fd and `dest` instead: `lc_openat_in` opens in the root, `LC_FILE_WRITE_IN_ROOT` writes there, `lc_directory_create_all_at` with `LC_DIRECTORY_IN_ROOT` makes directories there and gives an fd to mount on, and `lc_directory_walk` with `LC_WALK_IN_ROOT` walks from there.
+
 ## Errors
 
 There is no `errno`. A function reports an error in its result, in one of two ways:

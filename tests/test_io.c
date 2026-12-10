@@ -2300,6 +2300,159 @@ static void test_directory_create_all_race(void) {
     helper_dir_remove();
 }
 
+/* The lowest fd that is not open: the same after a call as before it when
+ * the call left no fd open. */
+static int32_t lowest_free_fd(void) {
+    lc_sysret fd = lc_kernel_open_file("/", O_PATH | O_CLOEXEC, 0);
+    if (fd >= 0) lc_kernel_close_file((int32_t)fd);
+    return (int32_t)fd;
+}
+
+/* Is fd an O_PATH, close-on-exec fd of the directory at path, by its
+ * device and inode? It closes fd. */
+static bool held_is(int32_t fd, const char *path) {
+    lc_file_info held, named;
+    bool same = fd >= 0 && lc_is_ok(lc_file_stat_fd(fd, &held)) &&
+                lc_is_ok(lc_file_stat_at(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &named)) &&
+                held.type == LC_DT_DIR && held.inode == named.inode &&
+                held.dev_major == named.dev_major && held.dev_minor == named.dev_minor;
+    if (fd < 0) return false;
+    lc_sysret flags = lc_kernel_fcntl(fd, F_GETFL, 0);
+    lc_sysret fd_flags = lc_kernel_fcntl(fd, F_GETFD, 0);
+    lc_kernel_close_file(fd);
+    return same && flags >= 0 && (flags & O_PATH) && fd_flags >= 0 && (fd_flags & FD_CLOEXEC);
+}
+
+/* lc_directory_create_all_at with flags 0 is lc_directory_create_all
+ * relative to dirfd, an O_PATH one here: its value and its rules, every
+ * symlink followed. An absolute path does not use dirfd. *fd gets an fd of
+ * the directory, made or there, and -1 on an error; no other fd is left
+ * open. */
+static void test_directory_create_all_at_relative(void) {
+    TEST_REQUIRE(helper_dir_make());
+    int32_t free_fd = lowest_free_fd();
+    lc_sysret dir = lc_kernel_open_file(HELPER_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(dir >= 0);
+    int32_t at = (int32_t)dir;
+    int32_t fd = -2;
+
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "one/two", 0750, 0, &fd), 2);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one/two"));
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/one").mode, made_mode(0750));
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/one/two").mode, made_mode(0750));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "one/two", 0750, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one/two"));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "one/three//", 0700, 0, NULL), 1);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "four/./five/../six", 0700, 0, NULL), 3);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/four/six").type, LC_DT_DIR);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, ".", 0700, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, HELPER_DIR));
+
+    /* AT_FDCWD, and absolute paths, for which dirfd is not even an fd. */
+    ASSERT_ANSWER(lc_directory_create_all_at(AT_FDCWD, HELPER_DIR "/seven/eight", 0700, 0, &fd), 2);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/seven/eight"));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "/", 0700, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, "/"));
+    ASSERT_ANSWER(lc_directory_create_all_at(-1, "/proc/self", 0700, 0, NULL), 0);
+
+    /* Every symlink is followed, as lc_directory_create_all follows it. */
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/file", "x", 1));
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("one", at, "to-one"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("file", at, "to-file"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("missing", at, "dangling"), 0);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "to-one/nine", 0700, 0, &fd), 1);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one/nine"));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "to-one", 0700, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one"));
+
+    /* An error: *fd is -1. */
+    static const struct { const char *path; int32_t error; int64_t made; } failing[] = {
+        { "file/a", LC_ERR_NOTDIR, 0 }, { "to-file", LC_ERR_NOTDIR, 0 }, { "file", LC_ERR_NOTDIR, 0 },
+        { "dangling/a", LC_ERR_NOENT, 0 }, { "new/../dangling", LC_ERR_NOENT, 1 },
+    };
+    for (size_t i = 0; i < sizeof failing / sizeof failing[0]; i++) {
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, failing[i].path, 0700, 0, &fd), failing[i].error,
+                     failing[i].made);
+        TEST_ASSERT_EQ(fd, -1);
+    }
+    fd = 5;
+    ASSERT_ERROR(lc_directory_create_all_at(-1, "relative", 0700, 0, &fd), LC_ERR_BADF, 0);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_sysret file = lc_kernel_open_file(HELPER_DIR "/file", O_PATH | O_CLOEXEC, 0);
+    TEST_REQUIRE(file >= 0);
+    ASSERT_ERROR(lc_directory_create_all_at((int32_t)file, "x", 0700, 0, &fd), LC_ERR_NOTDIR, 0);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_kernel_close_file((int32_t)file);
+    TEST_ASSERT(file_is(HELPER_DIR "/file", "x"));
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 8);
+
+    lc_kernel_close_file(at);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    helper_dir_remove();
+}
+
+/* A flag but LC_DIRECTORY_IN_ROOT, each bit the other flags of
+ * <lightc/io.h> take among them, a NULL path, a mode outside 07777, an
+ * empty path and one of 4096 bytes are refused before any system call, as
+ * the faultinject build checks, in a root too, which needs no openat2 for
+ * them. *fd is -1 after each. The kernel gives the rest, as
+ * lc_directory_create_all's. The flags of a lookup in a root share
+ * LC_DIRECTORY_IN_ROOT's bit. */
+static void test_directory_create_all_at_refused(void) {
+    TEST_REQUIRE(helper_dir_make());
+    lc_sysret dir = lc_kernel_open_file(HELPER_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(dir >= 0);
+    int32_t at = (int32_t)dir;
+    int32_t fd;
+    static char name[300], too_long[4200];
+    lc_bytes_fill(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = '\0';
+    long_path(too_long, 4096);
+
+    TEST_ASSERT_EQ(LC_DIRECTORY_IN_ROOT, 0x10);
+    TEST_ASSERT(LC_WALK_IN_ROOT == LC_DIRECTORY_IN_ROOT && LC_FILE_WRITE_IN_ROOT == LC_DIRECTORY_IN_ROOT &&
+                LC_FILE_READ_IN_ROOT == LC_DIRECTORY_IN_ROOT);
+    static const int32_t bad[] = {
+        0x1, 0x2, 0x4, 0x8, 0x20, 0x40, LC_DIRECTORY_IN_ROOT | 0x1, LC_DIRECTORY_IN_ROOT | 0x20,
+        (int32_t)0x80000000u, -1,
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, "a/b", 0700, bad[i], &fd), LC_ERR_INVAL, 0);
+        TEST_ASSERT_EQ(fd, -1);
+        ASSERT_ERROR(lc_directory_create_all_at(at, "a/b", 0700, bad[i], NULL), LC_ERR_INVAL, 0);
+    }
+    static const int32_t flags[] = { 0, LC_DIRECTORY_IN_ROOT };
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        static const struct { int32_t mode; int32_t error; } checks[] = {
+            { 010000, LC_ERR_INVAL }, { -1, LC_ERR_INVAL }, { 0700, LC_ERR_NOENT }, { 0700, LC_ERR_NAMETOOLONG },
+        };
+        const char *paths[] = { "a", "a", "", too_long };
+        for (size_t k = 0; k < sizeof checks / sizeof checks[0]; k++) {
+            fd = 5;
+            ASSERT_ERROR(lc_directory_create_all_at(at, paths[k], checks[k].mode, flags[i], &fd),
+                         checks[k].error, 0);
+            TEST_ASSERT_EQ(fd, -1);
+        }
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, NULL, 0700, flags[i], &fd), LC_ERR_INVAL, 0);
+        TEST_ASSERT_EQ(fd, -1);
+    }
+    ASSERT_ERROR(lc_directory_create_all_at(at, name, 0700, 0, &fd), LC_ERR_NAMETOOLONG, 0);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 0);
+
+    if (lc_kernel_getuid() != 0) {
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, "locked/inner", 0500, 0, &fd), LC_ERR_ACCES, 1);
+        TEST_ASSERT_EQ(fd, -1);
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/locked", 0700, 0), 0);
+        TEST_ASSERT_EQ(dir_count(HELPER_DIR "/locked"), 0);
+    }
+    lc_kernel_close_file(at);
+    helper_dir_remove();
+}
+
 /* lc_file_remove_durable removes a file, then finds none, which is no
  * error. It removes a symlink, not its target, and no directory. A sync
  * that fails after the unlink gives its error with value 1. */
@@ -2513,6 +2666,68 @@ static void test_file_helpers_fault_steps(void) {
     ASSERT_ANSWER(lc_file_exists(file), 0);
     helper_dir_remove();
 }
+
+/* lc_directory_create_all_at: what it refuses makes no system call, with
+ * flags 0 and in a root. With flags 0 it makes lc_directory_create_all's
+ * calls relative to dirfd, then, for an fd, one openat, whose error comes
+ * with the number of directories made, which stay, and *fd -1. Without an
+ * fd it makes no openat. A mkdirat that fails leaves those made before it.
+ * No fd is left open. */
+static void test_directory_create_all_at_fault_steps(void) {
+    TEST_REQUIRE(helper_dir_make());
+    lc_sysret dir = lc_kernel_open_file(HELPER_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(dir >= 0);
+    int32_t at = (int32_t)dir;
+    int32_t free_fd = lowest_free_fd();
+    int32_t fd;
+
+    lc_fault_reset();
+    static const int64_t calls[] = { SYS_mkdirat, SYS_statx, SYS_openat, SYS_openat2, SYS_close };
+    int64_t rules[sizeof calls / sizeof calls[0]];
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        rules[i] = fail_calls(calls[i], 1, 0, LC_ERR_IO);
+        TEST_REQUIRE(rules[i] >= 0);
+    }
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 0700, 0x40, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 0700, LC_DIRECTORY_IN_ROOT | 0x1, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, NULL, 0700, LC_DIRECTORY_IN_ROOT, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 010000, LC_DIRECTORY_IN_ROOT, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 010000, 0, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "", 0700, LC_DIRECTORY_IN_ROOT, &fd), LC_ERR_NOENT, 0);
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) TEST_ASSERT_EQ(lc_fault_hits(rules[i]), 0);
+    lc_fault_reset();
+
+    int64_t rule = fail_calls(SYS_openat, 1, 1, LC_ERR_MFILE);
+    TEST_REQUIRE(rule >= 0);
+    fd = 5;
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a/b/c", 0700, 0, &fd), LC_ERR_MFILE, 3);
+    TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_fault_reset();
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/a/b/c").type, LC_DT_DIR);
+
+    rule = fail_calls(SYS_openat, 1, 0, LC_ERR_MFILE);
+    TEST_REQUIRE(rule >= 0);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "a/b/c", 0700, 0, NULL), 0);
+    TEST_ASSERT_EQ(lc_fault_hits(rule), 0);
+    lc_fault_reset();
+
+    /* The whole path's mkdirat is the first, "d"'s the second, "d/e"'s the
+     * third. */
+    rule = fail_calls(SYS_mkdirat, 3, 1, LC_ERR_NOSPC);
+    TEST_REQUIRE(rule >= 0);
+    fd = 5;
+    ASSERT_ERROR(lc_directory_create_all_at(at, "d/e/f", 0700, 0, &fd), LC_ERR_NOSPC, 1);
+    TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_fault_reset();
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/d").type, LC_DT_DIR);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/d/e").type, LC_DT_UNKNOWN);
+
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    lc_kernel_close_file(at);
+    helper_dir_remove();
+}
 #endif
 
 int main(int argc, char **argv, char **envp) {
@@ -2601,9 +2816,12 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_directory_create_all_not_a_directory);
     TEST_RUN(test_directory_create_all_refused);
     TEST_RUN(test_directory_create_all_race);
+    TEST_RUN(test_directory_create_all_at_relative);
+    TEST_RUN(test_directory_create_all_at_refused);
     TEST_RUN(test_file_remove_durable);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_file_helpers_fault_steps);
+    TEST_RUN(test_directory_create_all_at_fault_steps);
 #endif
 
     return test_main();

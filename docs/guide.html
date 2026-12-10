@@ -427,7 +427,7 @@ lc_result r = lc_path_join(host, sizeof host, rootfs, "/etc/resolv.conf");
 if (r.error) return r;   /* LC_ERR_NAMETOOLONG, or LC_ERR_INVAL for a ".." */
 ```
 
-A symlink in the joined path can still lead out of `rootfs` when it is opened: the text cannot see it. `lc_openat_in` of `io.h` opens a path confined to a directory, and [Contracts](contracts.html#paths) gives the rules each function is held to.
+A path so joined stays in `rootfs` as text only: used by name, to open, write, make a directory or mount there, it follows `rootfs`'s symlinks, out of it too, which the text cannot see. To stay in the root, give the call the root's fd and the path in it: `lc_openat_in` of `io.h` opens there, `LC_FILE_WRITE_IN_ROOT` writes, `lc_directory_create_all_at` with `LC_DIRECTORY_IN_ROOT` makes directories and gives an fd to mount on, and `LC_WALK_IN_ROOT` starts a walk there. [Contracts](contracts.html#paths) gives the rules each function is held to.
 
 {.source}
 Header: `include/lightc/path.h`. Source: `src/path.c`.

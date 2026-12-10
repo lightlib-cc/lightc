@@ -87,6 +87,11 @@ lc_cpu_count_available	sched_getaffinity	x86_64 aarch64
 lc_directory_close	close	x86_64 aarch64
 lc_directory_create_all	mkdirat	x86_64 aarch64
 lc_directory_create_all	statx	x86_64 aarch64
+lc_directory_create_all_at	close	x86_64 aarch64
+lc_directory_create_all_at	mkdirat	x86_64 aarch64
+lc_directory_create_all_at	openat	x86_64 aarch64
+lc_directory_create_all_at	openat2	x86_64 aarch64
+lc_directory_create_all_at	statx	x86_64 aarch64
 lc_directory_is_empty	close	x86_64 aarch64
 lc_directory_is_empty	getdents64	x86_64 aarch64
 lc_directory_is_empty	openat	x86_64 aarch64
@@ -100,6 +105,7 @@ lc_directory_walk	madvise	x86_64 aarch64
 lc_directory_walk	mmap	x86_64 aarch64
 lc_directory_walk	munmap	x86_64 aarch64
 lc_directory_walk	openat	x86_64 aarch64
+lc_directory_walk	openat2	x86_64 aarch64
 lc_directory_walk	statx	x86_64 aarch64
 lc_directory_walk	write	x86_64 aarch64
 lc_event_fd_create	eventfd2	x86_64 aarch64

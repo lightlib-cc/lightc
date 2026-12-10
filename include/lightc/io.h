@@ -12,7 +12,8 @@
  * Opening in a root confines a path to a directory with openat2.
  * File status comes from the statx syscall.
  * Directory listing wraps the getdents64 syscall, and the directory walk
- * goes through a tree with it, one fd per level, following no symlink.
+ * goes through a tree with it, one fd per level, following no symlink
+ * below its start.
  * Mapped files map a whole file into memory, read-only, with mmap.
  */
 
@@ -547,18 +548,62 @@ void lc_directory_close(lc_directory *dir);
  * Directory Walk
  *
  * lc_directory_walk goes through a tree, the directory at path relative to
- * dirfd and everything below it, and calls visit for each entry. It looks
- * no path up twice: it opens each directory relative to the fd of the one
- * that holds it, by the single name getdents64 gave, with openat and
- * O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, and lists it through
- * that fd. So it never follows a symlink, the start's neither, which gives
- * LC_ERR_NOTDIR: a symlink is visited as one, LC_DT_LNK, whatever it
- * points at, and so is a symlink that takes a directory's place between
- * the listing and the open, which O_NOFOLLOW refuses; a statx of the name
- * with AT_SYMLINK_NOFOLLOW then gives what is there. It never goes up by
- * "..": it leaves a directory by closing its fd and going on with the
- * parent's, so a directory that is renamed while the walk is in it is
- * walked where it is.
+ * dirfd and everything below it, and calls visit for each entry. Below the
+ * start it looks no path up: it opens each directory relative to the fd of
+ * the one that holds it, by the single name getdents64 gave, with openat
+ * and O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, and lists it
+ * through that fd. So below the start it never follows a symlink: a
+ * symlink is visited as one, LC_DT_LNK, whatever it points at, and so is a
+ * symlink that takes a directory's place between the listing and the open,
+ * which O_NOFOLLOW refuses; a statx of the name with AT_SYMLINK_NOFOLLOW
+ * then gives what is there. It never goes up by "..": it leaves a
+ * directory by closing its fd and going on with the parent's, so a
+ * directory that is renamed while the walk is in it is walked where it is.
+ *
+ * The start is path, looked up once, with the same flags. Its last
+ * component is not followed: a start that is a symlink gives
+ * LC_ERR_NOTDIR. The components before it are followed, as openat follows
+ * them, as are "/" and "..": so a walk of "tree/link/sub" walks wherever
+ * tree/link leads, out of tree too. With LC_WALK_IN_ROOT the start is
+ * looked up as lc_openat_in looks a path up (see Opening in a Root), in
+ * the root dirfd is open on, with the same flags: "/", ".." and each
+ * symlink on the way stay in that root, the last component is still not
+ * followed, and without openat2 the start's open fails, LC_ERR_NOSYS or
+ * LC_ERR_PERM, an LC_WALK_ERROR at depth 0 after which nothing is visited.
+ * So a subtree of a container's root, sub, is walked with
+ * lc_directory_walk(root, sub, LC_WALK_IN_ROOT, ...), or as "." of the fd
+ * that lc_openat_in(root, sub, O_PATH | O_DIRECTORY, 0) gives.
+ *
+ * Acting on an entry: parent_fd and name name it, one name in an open
+ * directory, so an *at call given them reaches the entry the walk visits,
+ * whatever is renamed above it, but for the start's, which are dirfd and
+ * path: act on the start through its fd. The path lc_directory_walk_path
+ * gives is for display and logs. A lookup of it again, from the start, goes
+ * through each directory on the way by name, and leads elsewhere once one
+ * of them is replaced, as by a symlink out of the tree. An *at call still
+ * follows a symlink at name unless it is told not to, so a chown -R written
+ * with fchownat and no flag changes the owner of whatever a symlink in the
+ * tree points at. What each needs:
+ *   AT_SYMLINK_NOFOLLOW     fchownat, utimensat, faccessat2, statx and
+ *                           lc_file_stat_at, execveat, open_tree and
+ *                           mount_setattr; fchmodat where the kernel takes
+ *                           it, from Linux 6.6 (lc_kernel_fchmodat says
+ *                           what to do before).
+ *   O_NOFOLLOW              openat and openat2, lc_openat_in's too.
+ *   LC_FILE_READ_NOFOLLOW   lc_file_read_all_at.
+ *   LC_FILE_WRITE_NOFOLLOW  a plain lc_file_write_all_at; an atomic one
+ *                           replaces a symlink at name, through none.
+ *   none                    unlinkat, renameat2, mkdirat, mknodat,
+ *                           symlinkat and readlinkat, which follow no
+ *                           symlink at name; linkat, unless given
+ *                           AT_SYMLINK_FOLLOW; move_mount, unless given
+ *                           MOVE_MOUNT_F_SYMLINKS or MOVE_MOUNT_T_SYMLINKS.
+ *   no flag stops it        lc_directory_create_all_at, which follows a
+ *                           symlink at name to a directory: with flags 0 it
+ *                           gives value 0 and an fd of that directory,
+ *                           wherever it is, and with LC_DIRECTORY_IN_ROOT
+ *                           follows it within the root. To make one name,
+ *                           call mkdirat with parent_fd.
  *
  * The visits, by entry->visit:
  *   LC_WALK_PRE    a directory, before its entries, with entry->fd open on
@@ -594,7 +639,8 @@ void lc_directory_close(lc_directory *dir);
  *   parent_fd  the directory that holds it, open: with name, it is what
  *              the *at calls take, such as unlinkat, lc_file_stat_at with
  *              AT_SYMLINK_NOFOLLOW, or openat with O_NOFOLLOW. For the
- *              start it is dirfd.
+ *              start it is dirfd, which with name looks path up again, as
+ *              openat does, with LC_WALK_IN_ROOT too.
  *   name       its name there, one component; for the start, path.
  *   fd         the directory itself, at LC_WALK_PRE and LC_WALK_POST, and
  *              at an LC_WALK_ERROR of its listing: for fstat, fgetxattr or
@@ -613,7 +659,9 @@ void lc_directory_close(lc_directory *dir);
  *
  * The errors, each an LC_WALK_ERROR of the entry it names first:
  *   - the start's open, at depth 0 with fd -1, as LC_ERR_NOTDIR for a
- *     start that is a symlink or no directory;
+ *     start that is a symlink or no directory, and with LC_WALK_IN_ROOT
+ *     those of lc_openat_in, as LC_ERR_NOSYS or LC_ERR_PERM without
+ *     openat2;
  *   - a directory's open, with fd -1, as LC_ERR_ACCES for one the caller
  *     may not read, or LC_ERR_MFILE at the limit of fds;
  *   - getdents64's, which ends the listing of a directory: its
@@ -664,6 +712,12 @@ void lc_directory_close(lc_directory *dir);
 /* lc_directory_walk's flag: enter no directory on another mount. */
 #define LC_WALK_SAME_MOUNT  0x1
 
+/* lc_directory_walk's flag: look the start up in the root dirfd is open
+ * on, as lc_openat_in does, and fail closed without openat2. The section
+ * above says what that follows. Its value is that of the other flags of a
+ * lookup in a root, as LC_DIRECTORY_IN_ROOT says. */
+#define LC_WALK_IN_ROOT     0x10
+
 /* The deepest that lc_directory_walk enters: the start is at depth 0. */
 #define LC_WALK_DEPTH_MAX   256
 
@@ -689,10 +743,14 @@ typedef int32_t (*lc_directory_walk_fn)(const lc_directory_walk_entry *entry, vo
 
 /*
  * Walk the tree at path, relative to dirfd, calling visit(entry, arg) for
- * the directory and each entry below it, depth first, and never following
- * a symlink. dirfd is AT_FDCWD for the current directory, and may be an
- * O_PATH fd; path "." walks dirfd's own directory. flags is 0 or
- * LC_WALK_SAME_MOUNT. value = the number of LC_WALK_PRE and LC_WALK_LEAF
+ * the directory and each entry below it, depth first, and following no
+ * symlink below path. dirfd is AT_FDCWD for the current directory, and may
+ * be an O_PATH fd; path "." walks dirfd's own directory. path's lookup
+ * follows each symlink on the way but the last, as openat with O_NOFOLLOW
+ * does, and with LC_WALK_IN_ROOT is made in the root dirfd is, as
+ * lc_openat_in's is.
+ * flags is 0, LC_WALK_SAME_MOUNT, LC_WALK_IN_ROOT, or both, each with its
+ * meaning. value = the number of LC_WALK_PRE and LC_WALK_LEAF
  * visits made, on an error too. error is 0 when the walk went through, or
  * ended with LC_WALK_STOP, or the error that ended it: that of an
  * LC_WALK_ERROR whose visit returned 0, or what visit returned.
@@ -709,6 +767,12 @@ typedef int32_t (*lc_directory_walk_fn)(const lc_directory_walk_entry *entry, vo
  * as "a/b/name", deeper. value = its length. LC_ERR_NAMETOOLONG when it
  * does not fit, with buf then "" where size is not 0. Only during the
  * visit of entry, whose walk the names belong to.
+ *
+ * The path is for display and logs, not to act on: a lookup of it again,
+ * from the start, may lead elsewhere once a directory on the way has been
+ * replaced, as by a symlink out of the tree. An *at call given parent_fd
+ * and name reaches the entry itself; Directory Walk above gives the flag
+ * each needs to follow no symlink there.
  */
 [[nodiscard]] lc_result lc_directory_walk_path(const lc_directory_walk_entry *entry, char *buf, size_t size);
 
@@ -823,11 +887,12 @@ typedef struct {
  *
  * Questions about a path, a directory made with each one above it, and a
  * file removed for good. They keep no state of lightc's and allocate
- * nothing: each uses only the caller's stack, some 4.5 KiB of it for
- * lc_directory_is_empty, lc_directory_create_all and
- * lc_file_remove_durable, which hold a directory's buffer or a path, and
- * under 0.5 KiB for the other two, so a signal handler, and the child of a
- * raw clone, can call them.
+ * nothing: each uses only the caller's stack, at most 4.7 KiB of it for
+ * lc_directory_is_empty, lc_directory_create_all,
+ * lc_directory_create_all_at and lc_file_remove_durable, which hold one
+ * directory's buffer or one copy of a path, and under 0.5 KiB for the
+ * other two, so a signal handler, and the child of a raw clone, can call
+ * them.
  *
  * lc_file_exists, lc_file_is_directory and lc_directory_is_empty answer in
  * value, 1 for yes and 0 for no, with error 0. An error means that the
@@ -927,8 +992,103 @@ typedef struct {
  * mkdirat, such as LC_ERR_ACCES, LC_ERR_ROFS, LC_ERR_NOSPC, LC_ERR_DQUOT or
  * LC_ERR_NAMETOOLONG for a component of more than 255 bytes, and of the
  * statx. The directories it made before an error stay.
+ *
+ * So it follows every symlink of path, each component's, wherever it
+ * leads. That is what a program wants of its own paths. A path in a tree
+ * that others can write, as one that lc_path_join(rootfs, dest) gives in a
+ * container's root, can lead it out of the tree, and with it a mount made
+ * on the directory by that path: lc_directory_create_all_at with
+ * LC_DIRECTORY_IN_ROOT makes the directories in the root, and gives an fd
+ * of the last.
  */
 [[nodiscard]] lc_result lc_directory_create_all(const char *path, int32_t mode);
+
+/* lc_directory_create_all_at's flag: make the directories in the root
+ * dirfd is open on, as lc_openat_in looks a path up there. The flags of a
+ * lookup in a root, LC_FILE_READ_IN_ROOT, LC_FILE_WRITE_IN_ROOT,
+ * LC_WALK_IN_ROOT and this one, share one bit, 0x10, which means nothing
+ * else to any call of this header: one of them given to another call of
+ * the family still means "in the root" there, and lc_file_map, which takes
+ * none, refuses it with LC_ERR_INVAL. src/io.c fails to build if their
+ * values differ, or a flag added later takes the bit. */
+#define LC_DIRECTORY_IN_ROOT  0x10
+
+/*
+ * Make the directory at path, relative to the directory dirfd is open on,
+ * with each directory above it that is missing, as lc_directory_create_all
+ * does relative to the current one. flags is 0 or LC_DIRECTORY_IN_ROOT:
+ * any other bit, a NULL path or a mode outside 07777 gives LC_ERR_INVAL
+ * before any system call.
+ *
+ * With flags 0, path is relative to dirfd as openat has it: an absolute
+ * path is looked up as is, AT_FDCWD is the current directory, and dirfd
+ * may be an O_PATH fd. The call is then lc_directory_create_all with dirfd
+ * in its mkdirat and statx calls: its value, its rules for what is there
+ * already, and its errors, every symlink of path followed.
+ *
+ * With LC_DIRECTORY_IN_ROOT, dirfd is a root that path never leads out of,
+ * as lc_openat_in has it (see Opening in a Root): "/" at the start of path
+ * or of a symlink's target is dirfd's directory, and ".." at its top stays
+ * there, so a symlink on the way, absolute or relative, and a "..", lead
+ * to a directory in the root, where a lookup of lc_path_join(rootfs, path)
+ * by name follows them out. The call:
+ *   1. looks the whole path up in the root, as lc_openat_in does, with
+ *      O_PATH | O_DIRECTORY: a directory there gives value 0, and any
+ *      error but LC_ERR_NOENT is the call's, before anything is made;
+ *   2. else goes through path from its first component to its last, and
+ *      makes each with one mkdirat of its name, relative to an fd it holds
+ *      of the directory above it, the root's own for the first; then looks
+ *      the path to that component up in the root, as in step 1, for the
+ *      fd of the next one's directory. "." and ".." make nothing.
+ * Each lookup is openat2's, with RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+ * made again while it gives EAGAIN, up to 32 times, as lc_openat_in's. So
+ * each directory the call makes is in the root, under one that a lookup in
+ * the root found, and the mkdirat of one name follows no symlink: one at
+ * the name is there already. lc_directory_create_all's rules hold in the
+ * root: a component that is there, a directory or a symlink that leads to
+ * one in the root, is gone through, and one that another process makes
+ * meanwhile counts as there; a file in the way, as the last component
+ * too, gives LC_ERR_NOTDIR; and a symlink that is dangling in the root
+ * gives LC_ERR_NOENT, its target not made, though outside the root the
+ * same symlink may lead to a directory. A loop of symlinks, or too many,
+ * gives LC_ERR_LOOP, and so does a magic link, as lc_openat_in has it.
+ * Repeated slashes are one, slashes at the end are dropped, and "/", "."
+ * and ".." name the root, there already.
+ *
+ * It fails closed, as lc_openat_in does: without openat2, before Linux 5.6
+ * or under a seccomp filter that answers it with ENOSYS or EPERM, step 1
+ * fails with LC_ERR_NOSYS or LC_ERR_PERM, and nothing is made. It never
+ * falls back to a lookup that could leave the root.
+ *
+ * fd is NULL, or where the call puts an fd of the directory at path, the
+ * one it made or found there, O_PATH | O_DIRECTORY | O_CLOEXEC, the
+ * caller's to close: on success only, and -1 on an error. In a root it is
+ * the fd of the last lookup, of a directory in the root whatever symlinks
+ * the root holds, so a mount on it goes by the fd, with nothing looked up
+ * again by name: lc_kernel_move_mount(tree, "", *fd, "",
+ * MOVE_MOUNT_F_EMPTY_PATH | MOVE_MOUNT_T_EMPTY_PATH) attaches there the
+ * tree that lc_kernel_open_tree copied with OPEN_TREE_CLONE, as a bind
+ * mount; without the mount API, lc_kernel_mount takes the target
+ * "/proc/self/fd/N", which procfs leads to that fd's directory. With
+ * flags 0 the fd comes from one openat more, of path relative to dirfd.
+ *
+ * value = the number of directories the call made, on an error too: 0
+ * when path is a directory already. The errors are those of
+ * lc_directory_create_all, and with LC_DIRECTORY_IN_ROOT those of
+ * lc_openat_in: LC_ERR_LOOP as above, LC_ERR_XDEV where a directory found
+ * was moved out of the root during its lookup, LC_ERR_AGAIN after 32
+ * tries, and LC_ERR_NOSYS or LC_ERR_PERM without openat2. With an fd and
+ * flags 0, the errors of its openat too, after the directories are made.
+ *
+ * Each fd the call opens is closed before it returns, but the one *fd
+ * gets: it holds two at most. It uses no memory of lightc's, only the
+ * caller's stack, one copy of path on it: at most 4.7 KiB with flags 0 and
+ * 4.5 KiB with LC_DIRECTORY_IN_ROOT in a debug build, some 4.5 and 4.3 KiB
+ * in a release or tiny one. So a signal handler, and the child of a raw
+ * clone, can call it.
+ */
+[[nodiscard]] lc_result lc_directory_create_all_at(int32_t dirfd, const char *path, int32_t mode,
+                                                   int32_t flags, int32_t *fd);
 
 /*
  * Remove the file at path, then fsync the directory that holds it with

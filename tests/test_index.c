@@ -715,6 +715,22 @@ static void case_lc_directory_is_empty(void) { enter(); (void)lc_directory_is_em
 static void case_lc_directory_create_all(void) { enter(); (void)lc_directory_create_all("/", 0755); }
 static void case_lc_file_remove_durable(void) { enter(); (void)lc_file_remove_durable("/dev/lightc-test-index-none"); }
 /*
+ * lc_directory_create_all_at, which makes nothing here. With flags 0 and
+ * an fd, of "/", which is there: the mkdirat that finds it, the statx that
+ * sees a directory and the openat of the fd. In the root "/", a name that
+ * /proc cannot hold: openat2's lookup of the path, which is not there, the
+ * mkdirat of "proc", which is, the lookup of proc, whose fd the call
+ * holds, the mkdirat of the name in it, which procfs refuses, and the
+ * close of that fd. Every call it can make.
+ */
+static void case_lc_directory_create_all_at(void) {
+    int32_t slash = (int32_t)lc_kernel_open_file("/", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    int32_t fd;
+    enter();
+    (void)lc_directory_create_all_at(AT_FDCWD, "/", 0755, 0, &fd);
+    (void)lc_directory_create_all_at(slash, "proc/lightc-test-index-none", 0755, LC_DIRECTORY_IN_ROOT, NULL);
+}
+/*
  * Opening in a root, a write in one and the walk. In a directory the case
  * makes in the suite's own, before enter(), an atomic write in that root
  * opens its directory with openat2 and goes through every step, and one
@@ -724,6 +740,8 @@ static void case_lc_file_remove_durable(void) { enter(); (void)lc_file_remove_du
  * walk goes through /dev and the directories in it, with
  * LC_WALK_SAME_MOUNT, so that it makes its statx, and its path is asked
  * in a visit, after which the case exits.
+ * The walk goes through /dev again from the root "/", with LC_WALK_IN_ROOT,
+ * so that its start is looked up with openat2.
  */
 static void case_lc_openat_in(void) { enter(); (void)lc_openat_in(-1, "x", O_RDONLY, 0); }
 static void case_lc_file_write_all_at(void) {
@@ -749,8 +767,10 @@ static int32_t index_walk_visit(const lc_directory_walk_entry *entry, void *arg)
     return entry->visit == LC_WALK_PRE && entry->depth >= 2 ? LC_WALK_SKIP : 0;
 }
 static void case_lc_directory_walk(void) {
+    int32_t slash = (int32_t)lc_kernel_open_file("/", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
     enter();
     (void)lc_directory_walk(AT_FDCWD, "/dev", LC_WALK_SAME_MOUNT, index_walk_visit, NULL);
+    (void)lc_directory_walk(slash, "dev", LC_WALK_SAME_MOUNT | LC_WALK_IN_ROOT, index_walk_visit, NULL);
 }
 static int32_t index_walk_path(const lc_directory_walk_entry *entry, void *arg) {
     (void)arg;
@@ -1514,6 +1534,7 @@ static const index_case cases[] = {
     CASE(lc_file_exists), CASE(lc_file_is_directory), CASE(lc_directory_is_empty),
     CASE(lc_directory_create_all), CASE(lc_file_remove_durable),
     CASE(lc_openat_in), CASE(lc_file_write_all_at), CASE(lc_directory_walk), CASE(lc_directory_walk_path),
+    CASE(lc_directory_create_all_at),
     CASE(lc_file_map), CASE(lc_file_unmap),
 
     CASE(lc_host_to_network_16), CASE(lc_host_to_network_32), CASE(lc_network_to_host_16),

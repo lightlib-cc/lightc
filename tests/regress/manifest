@@ -158,3 +158,9 @@ SEC-fs-12               gating
 SEC-parsers-2           gating
 SEC-parsers-4           gating
 SEC-parsers-6           gating
+
+# S.11: no call made a directory in a root, and the walk's text said its
+# start's lookup followed no symlink, where openat followed every one but
+# the last
+SEC-fs-2                gating
+SEC-fs-3                gating

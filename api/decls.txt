@@ -117,6 +117,7 @@ lightc/heap.h: size_t lc_heap_trim(size_t keep_bytes);
 lightc/io.h: typedef struct { ... } lc_directory;
 lightc/io.h: void lc_directory_close(lc_directory *dir);
 lightc/io.h: [[nodiscard]] lc_result lc_directory_create_all(const char *path, int32_t mode);
+lightc/io.h: [[nodiscard]] lc_result lc_directory_create_all_at(int32_t dirfd, const char *path, int32_t mode, int32_t flags, int32_t *fd);
 lightc/io.h: typedef struct { ... } lc_directory_entry;
 lightc/io.h: [[nodiscard]] lc_result lc_directory_is_empty(const char *path);
 lightc/io.h: bool lc_directory_next(lc_directory *dir, lc_directory_entry *entry);

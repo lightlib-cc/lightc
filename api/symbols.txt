@@ -87,6 +87,7 @@ T lc_cpu_x86_64_level
 T lc_crc32_add
 T lc_directory_close
 T lc_directory_create_all
+T lc_directory_create_all_at
 T lc_directory_is_empty
 T lc_directory_next
 T lc_directory_open
