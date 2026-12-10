@@ -15,6 +15,8 @@
  * map, and the kernel refuses any later one. An lc_id_range is one such
  * line. lc_userns_set_maps checks the maps it is given as the kernel
  * would, then writes each in one write.
+ * lc_userns_set_maps_pidfd does the same for the process that a pidfd
+ * refers to, and for no other.
  *
  * Who may write what is the kernel's to say. The caller must be in the
  * target's user namespace or in its parent, as the parent that cloned the
@@ -71,6 +73,16 @@ typedef struct {
  * that pid. A /proc that is a plain directory, a symlink or of another
  * filesystem, as a container's root holds before procfs is mounted on it,
  * counts as not mounted, as below.
+ *
+ * A pid is free again once its process is reaped, and a later process can
+ * take it, so a pid alone does not tell one process from another, as
+ * <lightc/process.h> says of its calls that take one. If the target ends
+ * and is reaped before the call, as by a SIGCHLD handler or another thread
+ * that waits for any child, and its pid goes to another process in a new
+ * user namespace of its own, the call writes the maps into that
+ * namespace, and that process gets the ids meant for the target.
+ * lc_userns_set_maps_pidfd, below, names the target by a pidfd, which
+ * refers to one process whatever becomes of its pid.
  *
  * uids and gids are the maps, uid_count and gid_count lines each. A map
  * given as NULL and 0 is not written, so a call may write the uid map
@@ -142,5 +154,84 @@ typedef struct {
  */
 [[nodiscard]] lc_result lc_userns_set_maps(int32_t pid, const lc_id_range *uids, size_t uid_count,
                                            const lc_id_range *gids, size_t gid_count, int32_t flags);
+
+/*
+ * Write the uid and gid maps of the process that the pidfd pidfd refers
+ * to, and deny it setgroups when flags ask, as lc_userns_set_maps does for
+ * a pid, but never those of another process that took its pid.
+ *
+ * pidfd is a pidfd of the target, as lc_pidfd_open gives one, or
+ * lc_process_spawn with LC_SPAWN_PIDFD: a parent may open one for its
+ * child at any time until it waits for it, and the pidfd then refers to
+ * that child whatever becomes of its pid. A pidfd of the caller itself
+ * maps its own namespace, as pid 0 does for lc_userns_set_maps. uids,
+ * uid_count, gids, gid_count and flags, the checks of them before any
+ * system call, each LC_ERR_INVAL with nothing written, what is written and
+ * in what order, and value are lc_userns_set_maps's. After those checks a
+ * pidfd below 0 gives LC_ERR_BADF, before any system call too.
+ *
+ * A procfs must be mounted at /proc, as for lc_userns_set_maps, and it may
+ * be a proc of the caller's pid namespace or of one above it: the call
+ * reads the target's pid as that procfs numbers it. So a process that
+ * cloned a pid namespace of its own and kept its parent's /proc, where
+ * the pid its own clone gave names another process or none, finds its
+ * child there all the same.
+ *
+ * Then, in this order:
+ *
+ *   1. Signal 0 through pidfd, which sends none: the kernel says whether
+ *      pidfd is a pidfd, and whether its process has been reaped.
+ *   2. /proc is opened and checked, as lc_userns_set_maps opens it, and
+ *      the pidfd's fdinfo is read through it, thread-self/fdinfo/PIDFD,
+ *      checked too: its "Pid:" line is the process's pid in the pid
+ *      namespace of that procfs, the number that names it there.
+ *   3. /proc/PID is opened relative to /proc, as a directory, with
+ *      O_PATH, and checked with fstatfs, as each file is.
+ *   4. Signal 0 through pidfd again. A process keeps its pid until it is
+ *      reaped, and a pid names one process at a time, so a process that
+ *      has not been reaped by now held its pid when the directory was
+ *      opened: the directory is that process's, and stays its whatever
+ *      later becomes of the pid. Had it been reaped before the open, and
+ *      its pid taken, the directory would be the other process's: this
+ *      check finds it gone, and nothing of the other's is opened.
+ *   5. Those of setgroups, gid_map and uid_map that the call writes are
+ *      opened relative to the directory and checked, each then the
+ *      process's file, or ENOENT once it is reaped, and written as
+ *      lc_userns_set_maps writes them.
+ *
+ * A process that has ended but is not yet reaped keeps its pid, so it
+ * passes both checks, and its files give what the kernel gives for them.
+ *
+ * The errors are lc_userns_set_maps's, and these, each with value 0 and
+ * nothing written:
+ *
+ *   LC_ERR_SRCH   the process has been reaped: at step 1, 2 or 4, or at a
+ *                 step that finds no file, after which the call asks the
+ *                 pidfd again.
+ *   LC_ERR_BADF   pidfd is below 0, is not open, or is no pidfd: another
+ *                 fd, or a /proc/PID directory, which pidfd_send_signal
+ *                 takes but whose fdinfo has no pid.
+ *   LC_ERR_NOENT  as for lc_userns_set_maps, and where the procfs at
+ *                 /proc does not show the caller, or the process, while
+ *                 the process is still there: a proc of a pid namespace
+ *                 below the caller's, whose thread-self is not there.
+ *   LC_ERR_INVAL  as for lc_userns_set_maps, and for a pidfd of a process
+ *                 outside the caller's pid namespace and those below it,
+ *                 which pidfd_send_signal does not reach.
+ *   LC_ERR_PERM   as for lc_userns_set_maps, and where the caller may not
+ *                 signal the process: one that may write its maps may,
+ *                 unless a security module refuses the signal alone.
+ *
+ * Without pidfds, as under a seccomp filter that refuses
+ * pidfd_send_signal, the call fails at step 1 with the filter's answer,
+ * LC_ERR_NOSYS or LC_ERR_PERM, as <lightc/process.h>'s pidfd calls do: it
+ * never falls back to the pid, which could name another process.
+ *
+ * It keeps no state, and its only memory is about 4.8 KiB of the caller's
+ * stack, most of it a buffer that holds the fdinfo, then a map's text, so
+ * the child of a raw clone and a signal handler can call it.
+ */
+[[nodiscard]] lc_result lc_userns_set_maps_pidfd(int32_t pidfd, const lc_id_range *uids, size_t uid_count,
+                                                 const lc_id_range *gids, size_t gid_count, int32_t flags);
 
 #endif /* LIGHTC_USERNS_H */

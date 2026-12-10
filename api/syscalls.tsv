@@ -670,6 +670,12 @@ lc_userns_set_maps	close	x86_64 aarch64
 lc_userns_set_maps	fstatfs	x86_64 aarch64
 lc_userns_set_maps	openat	x86_64 aarch64
 lc_userns_set_maps	write	x86_64 aarch64
+lc_userns_set_maps_pidfd	close	x86_64 aarch64
+lc_userns_set_maps_pidfd	fstatfs	x86_64 aarch64
+lc_userns_set_maps_pidfd	openat	x86_64 aarch64
+lc_userns_set_maps_pidfd	pidfd_send_signal	x86_64 aarch64
+lc_userns_set_maps_pidfd	read	x86_64 aarch64
+lc_userns_set_maps_pidfd	write	x86_64 aarch64
 lc_wait_fd	clock_gettime	x86_64 aarch64
 lc_wait_fd	ppoll	x86_64 aarch64
 lc_writer_create	exit_group	x86_64 aarch64

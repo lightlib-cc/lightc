@@ -1073,6 +1073,16 @@ static void case_lc_userns_set_maps(void) {
     enter();
     (void)lc_userns_set_maps(0, one, 1, one, 1, 0);
 }
+/* The same maps through a pidfd of the case's own process, opened before
+ * enter(): the call signals it 0, reads the pidfd's fdinfo, opens the
+ * process's directory, signals it again, then opens, writes and closes as
+ * lc_userns_set_maps does. */
+static void case_lc_userns_set_maps_pidfd(void) {
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    lc_result pidfd = lc_pidfd_open(lc_kernel_get_process_id(), 0);
+    enter();
+    (void)lc_userns_set_maps_pidfd(pidfd.error == 0 ? (int32_t)pidfd.value : -1, one, 1, one, 1, 0);
+}
 
 /* lightc/path.h: lexical, so each case only calls its function, with any
  * buffer on its own stack: the filter allows it no system call, and the
@@ -1580,7 +1590,7 @@ static const index_case cases[] = {
     CASE(lc_proc_path), CASE(lc_process_start_time),
     CASE(lc_close_range), CASE(lc_close_all_except), CASE(lc_process_spawn),
 
-    CASE(lc_userns_set_maps),
+    CASE(lc_userns_set_maps), CASE(lc_userns_set_maps_pidfd),
     CASE(lc_netlink_begin), CASE(lc_netlink_add_data), CASE(lc_netlink_add_attr), CASE(lc_netlink_add_attr_u8),
     CASE(lc_netlink_add_attr_u16), CASE(lc_netlink_add_attr_u32), CASE(lc_netlink_add_attr_string),
     CASE(lc_netlink_nest_begin), CASE(lc_netlink_nest_end), CASE(lc_netlink_finish), CASE(lc_netlink_messages),

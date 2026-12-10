@@ -99,8 +99,13 @@ test_sandbox    12
 # as not procfs's, skip, as qemu-user's clone refuses the namespace flags:
 # eight, one SKIP: line each. Its six tests of lc_userns_set_maps's checks
 # make no namespace and run, so the suite needs no place in the job's
-# LIGHTC_TEST_ALLOW_SKIP.
-test_userns     8
+# LIGHTC_TEST_ALLOW_SKIP. Of lc_userns_set_maps_pidfd's, the five that
+# map children through a pidfd, the one that mounts files that are not
+# procfs's in a sandbox and the one that maps a child through the /proc of
+# the pid namespace above a sandbox's skip too, seven more; its three that
+# take a reaped child's pidfd, fds that are no pidfd and the read of a
+# pidfd's fdinfo make no namespace and run.
+test_userns     15
 
 # test_netlink makes and changes interfaces in a network namespace of its
 # own, in a sandbox of tests/sandbox.h, whose user namespace qemu-user's
@@ -217,6 +222,12 @@ regress/SEC-fs-3                 2
 regress/SEC-startup-1            7
 regress/SEC-startup-2            1
 regress/SEC-fs-12                2
+
+# SEC-fs-6's three tests each run in a sandbox of tests/sandbox.h, whose
+# namespace flags qemu-user's clone refuses, so each skips, one SKIP: line
+# each, and the job's LIGHTC_TEST_ALLOW_SKIP names it. The native aarch64
+# jobs run them.
+regress/SEC-fs-6                 3
 
 # qemu-user 8.2 hangs the child of a fork made while another thread was
 # starting one, at the child's first thread start, and HEAP-fork-locks

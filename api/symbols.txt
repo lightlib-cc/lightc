@@ -423,6 +423,7 @@ T lc_tls_key_create
 T lc_tls_key_create_with_destructor
 T lc_tls_set
 T lc_userns_set_maps
+T lc_userns_set_maps_pidfd
 T lc_wait_fd
 T lc_wait_status_exit_code
 T lc_writer_create

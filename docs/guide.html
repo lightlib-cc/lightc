@@ -893,5 +893,19 @@ bool same = now.error == 0 && then.error == 0 && now.value == then.value;
 
 A process that has ended but is not yet reaped keeps its start time. Neither function allocates or touches any state of the library, so a signal handler and the child of a raw clone can call both. [Contracts](contracts.html#proc) gives the rules each is held to.
 
+A pidfd tells a process apart for good, where the caller may open one, as for its own child. `lc_userns_set_maps` of `userns.h` names its target by a pid, and writes the maps of whatever process holds that pid when it opens the files: if the child the maps were meant for has ended and been reaped, as by a `SIGCHLD` handler or a thread that waits for any child, and another process has taken its pid in a user namespace of its own, that process gets the ids. `lc_userns_set_maps_pidfd` names the target by a pidfd, which refers to one process whatever becomes of its pid, and gives `LC_ERR_SRCH`, with nothing written, once that process is reaped; its maps, flags, checks and value are `lc_userns_set_maps`'s. A container runtime that starts its child with `LC_SPAWN_PIDFD` has the pidfd:
+
+```c
+lc_spawn_options options = { .path = init_path, .argv = argv, .envp = envp, .flags = LC_SPAWN_PIDFD };
+lc_spawn_result child;
+lc_result r = lc_process_spawn(&options, NULL, 0, &child);
+if (r.error != 0) return r;
+/* The child makes a user namespace of its own, then says so through a pipe. */
+lc_id_range uids[1] = { { 0, uid, 1 } }, gids[1] = { { 0, gid, 1 } };   /* 0 inside: the runtime's own ids */
+r = lc_userns_set_maps_pidfd(child.pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+```
+
+The call reads the pid from the pidfd's fdinfo through `/proc`, opens that pid's directory there, and asks the pidfd whether the process has been reaped before it opens a file relative to that directory, so the files it writes are the child's. It allocates nothing and touches no state of the library either. [Contracts](contracts.html#userns) gives the rules it is held to.
+
 {.source}
-Headers: `include/lightc/time.h`, `process.h`. Source: `src/time.c`, `src/proc.c`.
+Headers: `include/lightc/time.h`, `process.h`, `userns.h`. Source: `src/time.c`, `src/proc.c`, `src/userns.c`.

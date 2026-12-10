@@ -169,3 +169,8 @@ SEC-fs-3                gating
 # and the symbol count, held to its own mapping
 SEC-loader-1            gating
 SEC-loader-2            gating
+
+# S.12: lc_userns_set_maps by a pid, which maps whatever process holds the
+# pid at the time, and lc_userns_set_maps_pidfd, which maps only the
+# process its pidfd refers to
+SEC-fs-6                gating

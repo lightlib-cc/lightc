@@ -181,5 +181,6 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 #define LC_HAS_COROUTINE_CONTEXT                     20299
 #define LC_HAS_FILE_READ_ALL_AT                      20299
 #define LC_HAS_DIRECTORY_CREATE_ALL_AT               20299
+#define LC_HAS_USERNS_SET_MAPS_PIDFD                 20299
 
 #endif /* LIGHTC_VERSION_H */
