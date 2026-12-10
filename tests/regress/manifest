@@ -164,3 +164,8 @@ SEC-parsers-6           gating
 # the last
 SEC-fs-2                gating
 SEC-fs-3                gating
+
+# S.9: the bounds the loader took from the file, the span of its PT_LOADs
+# and the symbol count, held to its own mapping
+SEC-loader-1            gating
+SEC-loader-2            gating

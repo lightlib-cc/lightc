@@ -58,7 +58,18 @@
  *                         p_align that is not a power of two, a table entry
  *                         size other than ELF64's, a DT_PLTREL other than
  *                         DT_RELA, two PT_LOADs with different protections
- *                         on one page, or a table outside the library.
+ *                         on one page, or a table outside the library; for
+ *                         a PT_LOAD whose end, rounded up to the page,
+ *                         passes 2^64, or PT_LOADs whose span holds no
+ *                         page, which it gives before it maps anything; for
+ *                         a PT_GNU_RELRO whose end passes 2^64 or any of
+ *                         whose pages lies outside the PT_LOADs' span; and
+ *                         for a symbol table of which the file's bytes hold
+ *                         no whole symbol, a DT_GNU_HASH table with no
+ *                         bucket or whose buckets the file's bytes do not
+ *                         hold, or a hash table that counts no symbol.
+ *                         Every page whose protection it sets lies in the
+ *                         library's own mapping.
  *
  * A library must not link liblightc.a. Its copy of lightc would keep
  * globals of its own but find its per-thread block through the thread
@@ -73,6 +84,15 @@
  * LC_ERR_NOENT for a name the library does not define, and with
  * LC_ERR_UNSUPPORTED for an IFUNC or TLS symbol, which has no address to
  * give without its resolver or a TLS block.
+ *
+ * A lookup takes at most as many steps as the library has symbols, a count
+ * lc_library_open finds once, from DT_HASH's nchain or the end of
+ * DT_GNU_HASH's last chain, and holds to the symbols that lie in the file's
+ * bytes from DT_SYMTAB on: a number past that, as an nchain of 2^32 - 1,
+ * is cut to it. So a lookup ends whatever the hash table holds: a chain
+ * that loops or has no end gives LC_ERR_NOENT for a name it has not met
+ * within the count, and a walk costs at most what the file gave, not the
+ * size of the library's mapping.
  */
 
 typedef struct lc_library lc_library;

@@ -15,6 +15,7 @@
 #include <lightc/heap.h>
 #include <lightc/io.h>
 #include <lightc/signal.h>
+#include <lightc/time.h>
 
 /* Set by main: the plugin, the scratch file the malformed copies of it
  * are written to, and the plugin of the RELRO test, all in the suite's
@@ -486,6 +487,445 @@ static void test_library_ssp_plugin_overrun_dies_by_sigabrt(void) {
     (void)fill(0x41, 64);
 }
 
+/* ========================================================================
+ * Bounds the loader takes from the file (SEC-loader-1, SEC-loader-2)
+ *
+ * Every bound the loader takes from the file is held to its own mapping. A
+ * span of the PT_LOADs that is 0, or whose rounding up to the page passes
+ * 2^64, is refused with LC_ERR_MALFORMED_ELF before anything is mapped; a
+ * PT_GNU_RELRO whose pages reach past the span is refused after, with the
+ * mapping unmapped. Either way the call leaves no fd and no mapping: every
+ * byte mapped after it was mapped before it, with the same protection, as
+ * /proc/self/maps gives them, read into static buffers with the raw calls,
+ * so that the reads map nothing; the stack, which grows as it is used, is
+ * left out. A lookup ends within the symbol count, whatever the hash table
+ * holds.
+ * ======================================================================== */
+
+#define PH_FLAGS      4
+#define PH_OFFSET     8
+#define PT_GNU_RELRO_ 0x6474e552u
+#define DT_NULL_      0
+#define DT_HASH_      4
+#define DT_GNU_HASH_  0x6ffffef5
+#define DT_DEBUG_     21            /* which the loader passes over */
+#define DYN_SIZE      16
+
+static void wr_u32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+
+/* A PT_LOAD of an object with no file bytes. */
+typedef struct {
+    uint64_t vaddr, memsz, align;
+    uint32_t flags;
+} bare_load;
+
+/* Writes to the scratch path an ELF64 shared object of this arch whose
+ * only bytes are its headers: the `count` PT_LOADs of `loads`, at most 3,
+ * which hold no file bytes, and a PT_DYNAMIC of no bytes at the first one's
+ * address, the one table an empty mapping could hold. False, with no
+ * scratch file left, where it cannot. */
+static bool write_bare_object(const bare_load *loads, uint16_t count) {
+    uint8_t file[64 + 4 * PHDR_SIZE] = {0};
+    if (count > 3) return false;
+    file[0] = 0x7f; file[1] = 'E'; file[2] = 'L'; file[3] = 'F';
+    file[4] = 2;                    /* ELFCLASS64 */
+    file[5] = 1;                    /* ELFDATA2LSB */
+    file[6] = 1;                    /* EV_CURRENT */
+    wr_u16(file + 16, 3);           /* ET_DYN */
+#if defined(__x86_64__)
+    wr_u16(file + 18, 62);          /* EM_X86_64 */
+#else
+    wr_u16(file + 18, 183);         /* EM_AARCH64 */
+#endif
+    wr_u32(file + 20, 1);           /* e_version */
+    wr_u64(file + EH_PHOFF, 64);
+    wr_u16(file + 52, 64);          /* e_ehsize */
+    wr_u16(file + EH_PHENTSIZE, PHDR_SIZE);
+    wr_u16(file + EH_PHNUM, (uint16_t)(count + 1));
+    for (uint16_t i = 0; i <= count; i++) {
+        uint8_t *ph = file + 64 + (size_t)i * PHDR_SIZE;
+        bool load = i < count;
+        wr_u32(ph + PH_TYPE, load ? PT_LOAD_ : PT_DYNAMIC_);
+        wr_u32(ph + PH_FLAGS, load ? loads[i].flags : 6);
+        wr_u64(ph + PH_VADDR, load ? loads[i].vaddr : loads[0].vaddr);
+        wr_u64(ph + 24, load ? loads[i].vaddr : loads[0].vaddr);   /* p_paddr */
+        wr_u64(ph + PH_MEMSZ, load ? loads[i].memsz : 0);
+        wr_u64(ph + PH_ALIGN, load ? loads[i].align : 8);
+    }
+    bool written = write_tmp(file, sizeof file);
+    if (!written) remove_tmp();
+    return written;
+}
+
+/* --- /proc/self/maps, read without the heap --- */
+
+#define MAPS_SIZE   (256 << 10)
+#define MAX_ENTRIES 4096
+
+typedef struct {
+    uint64_t start, stop;
+    char     perms[4];      /* as "rw-p" */
+    bool     stack;         /* the main thread's stack */
+} map_entry;
+
+static char      maps_text[MAPS_SIZE];
+static map_entry maps_before[MAX_ENTRIES], maps_after[MAX_ENTRIES];
+
+/* Reads /proc/self/maps into `entries` with open, read and close alone;
+ * the number of entries, 0 if it cannot be read whole. */
+static size_t maps_read(map_entry *entries) {
+    lc_sysret fd = lc_kernel_open_file("/proc/self/maps", O_RDONLY | O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    size_t length = 0;
+    for (;;) {
+        if (length == MAPS_SIZE) {      /* longer than the buffer */
+            length = 0;
+            break;
+        }
+        lc_sysret n = lc_kernel_read_bytes((int32_t)fd, maps_text + length, MAPS_SIZE - length);
+        if (n == -LC_ERR_INTR) continue;
+        if (n < 0) length = 0;
+        if (n <= 0) break;
+        length += (size_t)n;
+    }
+    lc_kernel_close_file((int32_t)fd);
+
+    size_t count = 0;
+    const char *p = maps_text, *end = maps_text + length;
+    while (p < end && count < MAX_ENTRIES) {
+        map_entry *entry = &entries[count++];
+        entry->start = parse_hex(&p, end);
+        if (p < end && *p == '-') p++;
+        entry->stop = parse_hex(&p, end);
+        if (p < end && *p == ' ') p++;
+        lc_bytes_copy(entry->perms, "????", 4);
+        if (end - p >= 4) lc_bytes_copy(entry->perms, p, 4);
+        const char *line = p;
+        while (p < end && *p != '\n') p++;
+        entry->stack = p - line >= 7 && lc_bytes_compare(p - 7, "[stack]", 7) == 0;
+        if (p < end) p++;
+    }
+    return p == end ? count : 0;
+}
+
+/* Whether every byte that `after` maps, but the stack's, `before` mapped
+ * with the same protection. */
+static bool maps_unchanged(const map_entry *before, size_t before_count, const map_entry *after,
+                           size_t after_count) {
+    for (size_t i = 0; i < after_count; i++) {
+        if (after[i].stack) continue;
+        uint64_t at = after[i].start;
+        while (at < after[i].stop) {
+            size_t j = 0;
+            while (j < before_count && !(before[j].start <= at && at < before[j].stop &&
+                                         lc_bytes_compare(before[j].perms, after[i].perms, 4) == 0))
+                j++;
+            if (j == before_count) return false;
+            at = before[j].stop;
+        }
+    }
+    return true;
+}
+
+/* lc_library_open of the scratch file must fail with LC_ERR_MALFORMED_ELF,
+ * and leave every fd and every mapping as it was. The call is made once
+ * before the fds and maps are read, so that the heap already holds the
+ * memory its allocations take. */
+static void assert_refused_leaving_nothing(void) {
+    lc_result_ptr warm = lc_library_open(TMP_PATH);
+    if (lc_ptr_is_ok(warm)) lc_library_close(warm.value);
+
+    int32_t fds = fds_open();
+    size_t before = maps_read(maps_before);
+    lc_result_ptr r = lc_library_open(TMP_PATH);
+    size_t after = maps_read(maps_after);
+    if (lc_ptr_is_ok(r)) lc_library_close(r.value);
+
+    TEST_ASSERT_PTR_ERR(r);
+    TEST_ASSERT_EQ(r.error, LC_ERR_MALFORMED_ELF);
+    TEST_ASSERT_EQ(fds_open(), fds);
+    TEST_REQUIRE(before > 0 && after > 0);
+    TEST_ASSERT(maps_unchanged(maps_before, before, maps_after, after));
+}
+
+/* PT_LOADs that hold no byte, all at one address on a page boundary, have
+ * a span of 0: nothing to map, and no sum that overflows. */
+static void test_library_span_of_zero_refused(void) {
+    const bare_load loads[] = { { .vaddr = 0x10000, .memsz = 0, .align = 0x10000, .flags = 4 } };
+    TEST_REQUIRE(write_bare_object(loads, 1));
+    assert_refused_leaving_nothing();
+    remove_tmp();
+}
+
+/* A PT_LOAD whose end does not overflow but rounds up to the page past
+ * 2^64. At 0 of 2^64 - 1 bytes the span wraps to 0. In the last page of
+ * the address space, at 2^64 - 0x800 of 0x100 bytes, the span is one page
+ * and does not wrap, and step 10, which measures from the span's start,
+ * would protect that page as it should; what wraps is the end that step
+ * 4's check of two PT_LOADs on one page takes from it. This tests that
+ * step 4 refuses a PT_LOAD whose end rounds up past 2^64 whether or not
+ * the span wraps, before anything is mapped. */
+static void test_library_span_rounding_wraps_refused(void) {
+    const bare_load whole[] = { { .vaddr = 0, .memsz = UINT64_MAX, .align = 0x10000, .flags = 4 } };
+    TEST_REQUIRE(write_bare_object(whole, 1));
+    assert_refused_leaving_nothing();
+
+    const bare_load top[] = { { .vaddr = UINT64_MAX - 0x7ff, .memsz = 0x100, .align = 0x1000, .flags = 4 } };
+    TEST_REQUIRE(write_bare_object(top, 1));
+    assert_refused_leaving_nothing();
+    remove_tmp();
+}
+
+/* A PT_LOAD whose pages lie outside the span. Step 4 takes the span over
+ * every PT_LOAD, so the only way one can lie outside it is a span whose
+ * rounding wraps, as here: the first PT_LOAD makes it 0, and the second,
+ * at 1 TiB, would be protected 1 TiB past the empty mapping's base. Step 4
+ * refuses it, so step 10's own check of each page range, which holds the
+ * same bound, is one no file can reach. */
+static void test_library_load_outside_span_refused(void) {
+    const bare_load loads[] = {
+        { .vaddr = 0, .memsz = UINT64_MAX, .align = 0x10000, .flags = 4 },
+        { .vaddr = (uint64_t)1 << 40, .memsz = 0x1000, .align = 0x1000, .flags = 6 },
+    };
+    TEST_REQUIRE(write_bare_object(loads, 2));
+    assert_refused_leaving_nothing();
+    remove_tmp();
+}
+
+/* Writes `size` bytes of `data` to the scratch path and frees `data`;
+ * false, with no scratch file left, where `ok` is false or the write
+ * fails. So a test that requires it leaves nothing behind. */
+static bool write_tmp_and_free(uint8_t *data, size_t size, bool ok) {
+    bool written = ok && write_tmp(data, size);
+    lc_heap_free(data);
+    if (!written) remove_tmp();
+    return written;
+}
+
+/* PT_GNU_RELRO is no PT_LOAD, and the span does not take it in: one any
+ * of whose pages lies past the span, or whose end passes 2^64, is refused,
+ * with the mapping unmapped, where it was passed over. One of less than a
+ * page, which protects nothing, is still passed over, and the plugin
+ * loads. */
+static void test_library_relro_past_span_refused(void) {
+    uint8_t *data = NULL;
+    size_t size = 0;
+    TEST_REQUIRE(lc_file_read_all(relro_plugin_path, &data, &size).error == 0);
+    uint64_t relro = find_phdr(data, size, PT_GNU_RELRO_);
+    if (relro == 0) lc_heap_free(data);
+    TEST_REQUIRE(relro != 0);
+    uint64_t vaddr = rd_u64(data + relro + PH_VADDR);
+    uint64_t memsz = rd_u64(data + relro + PH_MEMSZ);
+
+    wr_u64(data + relro + PH_MEMSZ, memsz + ((uint64_t)1 << 30));
+    bool written = write_tmp(data, size);
+    if (written) assert_refused_leaving_nothing();
+
+    wr_u64(data + relro + PH_MEMSZ, 0 - vaddr + 0x1000);   /* its end wraps to 0x1000 */
+    written = written && write_tmp(data, size);
+    if (written) assert_refused_leaving_nothing();
+
+    wr_u64(data + relro + PH_MEMSZ, 0);
+    written = write_tmp_and_free(data, size, written);
+    TEST_REQUIRE(written);
+    lc_result_ptr r = lc_library_open(TMP_PATH);
+    TEST_ASSERT_PTR_OK(r);
+    if (lc_ptr_is_ok(r)) lc_library_close(r.value);
+    remove_tmp();
+}
+
+/* --- test_plugin.so, with a table of the test's after its file bytes --- */
+
+#define DT_SYMTAB_ 6
+
+/* A copy of test_plugin.so, on the heap, with room for a table at the end
+ * of the file bytes of its last PT_LOAD, over the sections there that no
+ * PT_LOAD loads. */
+typedef struct {
+    uint8_t *data;
+    size_t   size;
+    uint64_t last;          /* the offset of its last PT_LOAD's header */
+    uint64_t dynamic;       /* and of its PT_DYNAMIC's */
+    uint64_t end_vaddr;     /* the address after the last PT_LOAD's file bytes, aligned to 8 */
+    uint64_t end_offset;    /* and its offset in the file */
+} plugin_copy;
+
+/* Reads the copy, with `room` bytes from end_offset on; false, with
+ * nothing allocated, where it cannot. */
+static bool plugin_copy_make(plugin_copy *copy, size_t room) {
+    *copy = (plugin_copy){0};
+    uint8_t *plugin = NULL;
+    size_t plugin_size = 0;
+    if (lc_file_read_all(PLUGIN_PATH, &plugin, &plugin_size).error != 0) return false;
+
+    bool ok = plugin_size >= 64;
+    uint64_t phoff = ok ? rd_u64(plugin + EH_PHOFF) : 0;
+    uint16_t phnum = ok ? rd_u16(plugin + EH_PHNUM) : 0;
+    for (uint16_t i = 0; ok && i < phnum; i++) {
+        uint64_t ph = phoff + (uint64_t)i * PHDR_SIZE;
+        ok = ph <= plugin_size && PHDR_SIZE <= plugin_size - ph;
+        if (!ok) break;
+        uint32_t type = rd_u32(plugin + ph + PH_TYPE);
+        if (type == PT_DYNAMIC_) copy->dynamic = ph;
+        if (type == PT_LOAD_ && (copy->last == 0 ||
+                                 rd_u64(plugin + ph + PH_VADDR) > rd_u64(plugin + copy->last + PH_VADDR)))
+            copy->last = ph;
+    }
+    ok = ok && copy->last != 0 && copy->dynamic != 0;
+    if (ok) {
+        uint64_t vaddr = rd_u64(plugin + copy->last + PH_VADDR);
+        copy->end_vaddr = (vaddr + rd_u64(plugin + copy->last + PH_FILESZ) + 7) & ~(uint64_t)7;
+        copy->end_offset = rd_u64(plugin + copy->last + PH_OFFSET) + (copy->end_vaddr - vaddr);
+        copy->size = copy->end_offset + room > plugin_size ? copy->end_offset + room : plugin_size;
+        lc_result_ptr data = lc_heap_allocate_zeroed(copy->size);
+        ok = lc_ptr_is_ok(data);
+        if (ok) copy->data = data.value;
+    }
+    if (ok) lc_bytes_copy(copy->data, plugin, plugin_size);
+    lc_heap_free(plugin);
+    return ok;
+}
+
+/* Puts the `count` words of `words` at end_offset, and makes the last
+ * PT_LOAD hold `file_bytes` of the file's bytes from end_vaddr on, and at
+ * least `memory_bytes` of memory. */
+static void plugin_copy_put(plugin_copy *copy, const uint32_t *words, size_t count, uint64_t file_bytes,
+                            uint64_t memory_bytes) {
+    for (size_t i = 0; i < count; i++) wr_u32(copy->data + copy->end_offset + 4 * i, words[i]);
+    uint64_t vaddr = rd_u64(copy->data + copy->last + PH_VADDR);
+    uint64_t filesz = copy->end_vaddr + file_bytes - vaddr;
+    uint64_t memsz = copy->end_vaddr + memory_bytes - vaddr;
+    wr_u64(copy->data + copy->last + PH_FILESZ, filesz);
+    if (rd_u64(copy->data + copy->last + PH_MEMSZ) < memsz) wr_u64(copy->data + copy->last + PH_MEMSZ, memsz);
+}
+
+/* Sets the value of the copy's first dynamic entry `tag` to `value`, and,
+ * where `retag` is not 0, makes the first entry of tag `tag` or `retag`
+ * one of `tag` and any other of either one of DT_DEBUG, which the loader
+ * passes over. False where it has no such entry. */
+static bool plugin_copy_set(plugin_copy *copy, uint64_t tag, uint64_t retag, uint64_t value) {
+    uint64_t dyn = rd_u64(copy->data + copy->dynamic + PH_OFFSET);
+    uint64_t dyn_end = dyn + rd_u64(copy->data + copy->dynamic + PH_FILESZ);
+    if (dyn > copy->size || dyn_end > copy->size || dyn_end < dyn) return false;
+    bool set = false;
+    for (; dyn_end - dyn >= DYN_SIZE && rd_u64(copy->data + dyn) != DT_NULL_; dyn += DYN_SIZE) {
+        uint64_t at = rd_u64(copy->data + dyn);
+        if (at != tag && (retag == 0 || at != retag)) continue;
+        if (set) {
+            if (retag != 0) wr_u64(copy->data + dyn, DT_DEBUG_);
+            continue;
+        }
+        wr_u64(copy->data + dyn, tag);
+        wr_u64(copy->data + dyn + 8, value);
+        set = true;
+    }
+    return set;
+}
+
+/* Writes a copy whose hash table entry names, as `tag`, a table at
+ * end_vaddr that runs `memory_words` words, of which the last PT_LOAD's
+ * file bytes hold the first `file_words`, those of `words`, and its memory
+ * the rest, zeros; false, with no scratch file left, where it cannot. */
+static bool write_plugin_with_hash(uint64_t tag, const uint32_t *words, size_t file_words,
+                                   size_t memory_words) {
+    plugin_copy copy;
+    bool ok = plugin_copy_make(&copy, file_words * sizeof(uint32_t));
+    if (ok) {
+        plugin_copy_put(&copy, words, file_words, file_words * sizeof(uint32_t),
+                        memory_words * sizeof(uint32_t));
+        ok = plugin_copy_set(&copy, tag, tag == DT_HASH_ ? DT_GNU_HASH_ : DT_HASH_, copy.end_vaddr);
+    }
+    return write_tmp_and_free(copy.data, copy.size, ok);
+}
+
+/* test_plugin.so with a DT_HASH table of its own, after the file bytes of
+ * its last PT_LOAD, which takes it in: one bucket, which starts the chain
+ * at symbol 1, a chain that goes from symbol 1 to 2 and back, and an
+ * nchain of 2^32 - 1, far past the symbols that fit in the mapping. The
+ * plugin's hash table entry names it, as DT_HASH; any other is passed
+ * over. A child loads it and looks up a name it does not define, which
+ * must give LC_ERR_NOENT within 2 s: the walk ends at the symbol count,
+ * which the loader holds to the symbols the file holds, not at nchain. */
+static void test_library_symbol_count_past_mapping(void) {
+    static const uint32_t table[6] = { 1, UINT32_MAX, 1, 0, 2, 1 };  /* nbucket, nchain, bucket, chains */
+    TEST_REQUIRE(write_plugin_with_hash(DT_HASH_, table, 6, 6));
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid < 0) remove_tmp();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        lc_result_ptr r = lc_library_open(TMP_PATH);
+        if (lc_ptr_is_err(r)) lc_kernel_exit(2);
+        lc_result_ptr symbol = lc_library_find_symbol(r.value, "no_such_symbol");
+        lc_kernel_exit(lc_ptr_is_err(symbol) && symbol.error == LC_ERR_NOENT ? 0 : 1);
+    }
+    int32_t status = 0;
+    lc_sysret reaped = 0;
+    int64_t start = lc_time_start_timer();
+    while ((reaped = lc_kernel_wait_for_child((int32_t)pid, &status, WNOHANG)) == 0 &&
+           lc_time_elapsed_milliseconds(start) < 2000)
+        lc_time_sleep_milliseconds(5);
+    if (reaped == 0) {
+        _test_print_text("  the lookup still runs after 2 s; killing it\n");
+        (void)lc_kernel_send_signal((int32_t)pid, SIGKILL);
+        (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    }
+    remove_tmp();
+    TEST_ASSERT_EQ(reaped, pid);        /* the lookup ended within 2 s */
+    TEST_ASSERT_EQ(status, 0);          /* loaded, and LC_ERR_NOENT */
+}
+
+/* test_plugin.so with DT_SYMTAB right after the file bytes of its last
+ * PT_LOAD, whose memory, zeros, takes a symbol in: a table in the mapping,
+ * but of which the file holds no symbol, as no linker makes, and whose
+ * count would be 0, which reloc_symbol takes as a table of unknown size.
+ * Refused, leaving nothing. */
+static void test_library_symtab_outside_file_bytes_refused(void) {
+    plugin_copy copy;
+    bool ok = plugin_copy_make(&copy, 0);
+    if (ok) {
+        plugin_copy_put(&copy, NULL, 0, 0, 24);     /* one Elf64_Sym of memory */
+        ok = plugin_copy_set(&copy, DT_SYMTAB_, 0, copy.end_vaddr);
+    }
+    TEST_REQUIRE(write_tmp_and_free(copy.data, copy.size, ok));
+    assert_refused_leaving_nothing();
+    remove_tmp();
+}
+
+/* test_plugin.so whose hash table entry names, as DT_GNU_HASH, a table
+ * whose header the last PT_LOAD's file bytes hold and whose one bucket
+ * lies right after them, in its memory alone: the count's walk over the
+ * buckets is held to the file's bytes, and no linker puts a table past
+ * them. And one whose table, all in the file, has no bucket, which no
+ * linker makes either. Each is refused, leaving nothing. */
+static void test_library_gnu_buckets_outside_file_bytes_refused(void) {
+    /* nbuckets, symndx, maskwords, shift2; the bucket, 0, in memory alone */
+    static const uint32_t past[4] = { 1, 1, 0, 0 };
+    TEST_REQUIRE(write_plugin_with_hash(DT_GNU_HASH_, past, 4, 5));
+    assert_refused_leaving_nothing();
+
+    static const uint32_t no_bucket[4] = { 0, 1, 0, 0 };
+    TEST_REQUIRE(write_plugin_with_hash(DT_GNU_HASH_, no_bucket, 4, 4));
+    assert_refused_leaving_nothing();
+    remove_tmp();
+}
+
+/* test_plugin.so whose hash table entry names a table, all in the file,
+ * that counts no symbol, though symbol 0 is always in the table: a
+ * DT_HASH table whose nchain is 0, and a DT_GNU_HASH table whose one
+ * bucket is empty and whose symndx is 0. A count of 0 means a table of
+ * unknown size, so each is refused, leaving nothing. */
+static void test_library_hash_table_counting_nothing_refused(void) {
+    static const uint32_t elf[3] = { 1, 0, 0 };            /* nbucket, nchain, bucket */
+    TEST_REQUIRE(write_plugin_with_hash(DT_HASH_, elf, 3, 3));
+    assert_refused_leaving_nothing();
+
+    static const uint32_t gnu[5] = { 1, 0, 0, 0, 0 };      /* nbuckets, symndx, maskwords, shift2, bucket */
+    TEST_REQUIRE(write_plugin_with_hash(DT_GNU_HASH_, gnu, 5, 5));
+    assert_refused_leaving_nothing();
+    remove_tmp();
+}
+
 /* ===== main ===== */
 
 int main(int argc, char **argv, char **envp) {
@@ -517,6 +957,16 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_library_dynamic_out_of_range);
     TEST_RUN(test_library_truncated_phdrs);
     TEST_RUN(test_library_p_align_not_power_of_two);
+
+    /* Bounds the loader takes from the file */
+    TEST_RUN(test_library_span_of_zero_refused);
+    TEST_RUN(test_library_span_rounding_wraps_refused);
+    TEST_RUN(test_library_load_outside_span_refused);
+    TEST_RUN(test_library_relro_past_span_refused);
+    TEST_RUN(test_library_symbol_count_past_mapping);
+    TEST_RUN(test_library_symtab_outside_file_bytes_refused);
+    TEST_RUN(test_library_gnu_buckets_outside_file_bytes_refused);
+    TEST_RUN(test_library_hash_table_counting_nothing_refused);
 
     return test_main();
 }
