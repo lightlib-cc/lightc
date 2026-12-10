@@ -174,3 +174,7 @@ SEC-loader-2            gating
 # pid at the time, and lc_userns_set_maps_pidfd, which maps only the
 # process its pidfd refers to
 SEC-fs-6                gating
+
+# C.1: the substring search, whose work grew as the length of the haystack
+# times the length of the needle
+SEC-parsers-3           gating

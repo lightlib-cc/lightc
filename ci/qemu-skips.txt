@@ -229,6 +229,16 @@ regress/SEC-fs-12                2
 # jobs run them.
 regress/SEC-fs-6                 3
 
+# SEC-parsers-3's nine tests each check the answers of a substring search
+# and then hold its CPU time to a bound, linear in the haystack and the
+# needle. Under qemu-user that time is the emulator's as much as the
+# search's, which the program tells by CLONE_VFORK, made a fork there, so
+# each test skips its bound once the answers are checked: nine, one SKIP:
+# line each, every test of the program, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names it. The native aarch64 jobs hold it to the
+# bound.
+regress/SEC-parsers-3            9
+
 # qemu-user 8.2 hangs the child of a fork made while another thread was
 # starting one, at the child's first thread start, and HEAP-fork-locks
 # makes such forks by design, so its two tests skip under qemu-user and

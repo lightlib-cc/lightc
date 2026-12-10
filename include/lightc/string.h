@@ -34,7 +34,21 @@ bool lc_string_ends_with(const char *str, size_t str_length,
 [[gnu::pure, gnu::nonnull(1)]]
 int64_t lc_string_find_byte(const char *str, size_t length, char byte);
 
-/* Find first occurrence of `needle` in `haystack`. Returns index, or -1 if not found. */
+/*
+ * Find first occurrence of `needle` in `haystack`. Returns index, or -1 if
+ * not found.
+ *
+ * It takes time O(haystack_length + needle_length) whatever bytes either
+ * holds, a needle that a client chose too: at most about 3 compares for
+ * each byte of the haystack and 8 for each byte of the needle, besides a
+ * scan for the needle's first byte, never one for each pair. An empty
+ * needle is found at 0, and a needle longer than the haystack is not
+ * found. It reads only the haystack_length bytes at haystack and the
+ * needle_length bytes at needle, none before or past either, so
+ * neither needs a NUL after it, and a NUL among them is a byte as any
+ * other. It makes no system call, allocates nothing and keeps no state, so
+ * a signal handler and the child of a raw clone can call it.
+ */
 [[gnu::pure, gnu::nonnull(1, 3)]]
 int64_t lc_string_find_substring(const char *haystack, size_t haystack_length,
                                  const char *needle, size_t needle_length);

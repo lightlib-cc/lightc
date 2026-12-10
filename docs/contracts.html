@@ -287,6 +287,13 @@ lightc keeps no random state: every byte is the kernel's, so a fork copies nothi
 
 `<lightc/parse.h>` gives the form each function takes, with the texts it refuses.
 
+## Searching text {#search}
+
+| Default | Enforced by |
+|---|---|
+| `lc_string_find_substring` takes time linear in the haystack and the needle, whatever bytes either holds, a needle a client chose among them: at most about 3 steps for each byte of the haystack and 8 for each byte of the needle, never one for each pair. `lc_string_contains` searches with it. | `regress/SEC-parsers-3`, whose child processes must search 64 KiB to 1 MiB of text for needles of 70 bytes to 4 KiB, in the worst cases of the old search, within 25 ns of CPU time a byte with optimization and 100 without, or be killed after 2 s |
+| It gives the first position of the needle, or -1, as the plain search that tries each position in turn does, an empty needle at 0 and a needle longer than the haystack nowhere, and it reads no byte before or past either. It makes no system call, allocates nothing and keeps no state, so a signal handler and the child of a raw clone can call it. | `test_string`: `test_find_substring_matches_the_plain_search_on_random_text`, of 100,000 cases from a fixed seed over alphabets of one to three symbols, and the tests of periodic needles, needles without a short period, matches at the very end, overlapping matches and bytes from 0x80 up; `test_find_substring_reads_only_its_bytes`; `test_index`: `test_string_h`; `diff_substring`, against glibc's `memmem`, in the hosted lane |
+
 ## Sorting {#sort}
 
 | Default | Enforced by |
