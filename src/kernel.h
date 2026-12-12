@@ -218,6 +218,13 @@ struct iovec {
  * number of fds, one more than the highest a new fd can take */
 #define RLIMIT_NOFILE         7
 
+/* --- fstatfs (<linux/magic.h>), for spawn.c, proc.c and userns.c: the
+ * check of src/proc_internal.h that what they opened under /proc is
+ * procfs's --- */
+
+/* lc_statfs's type for procfs */
+#define PROC_SUPER_MAGIC      0x9fa0
+
 /* --- arch_prctl (<asm/prctl.h>, x86_64 only), for heap.c --- */
 
 #if defined(__x86_64__)

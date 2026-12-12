@@ -135,3 +135,46 @@ CORO-mxcsr              gating
 # B.3: the stack protector's canary at %fs:0x28, the heap local's word until
 # the control block
 HEAP-ssp-canary         gating
+
+# S.7: the opens of a regular file by path, each of which took whatever the
+# path named: the plain write in a root, the read of a path someone else
+# chose, the plugin's and the log's
+SEC-fs-1                gating
+SEC-fs-4                gating
+SEC-loader-3            gating
+SEC-parsers-1           gating
+
+# S.8: the files of /proc that the closes, lc_process_start_time and
+# lc_userns_set_maps took as procfs's whatever was mounted there, and the
+# closes' listing of the leader's table for a thread's own
+SEC-startup-1           gating
+SEC-startup-2           gating
+SEC-fs-12               gating
+
+# S.10: log lines that stay one line of valid UTF-8: a JSON line that
+# copied bytes of no valid UTF-8 sequence, a text line that wrote the C1
+# controls, U+2028, U+2029 and such bytes as they were, and a level past
+# the tables
+SEC-parsers-2           gating
+SEC-parsers-4           gating
+SEC-parsers-6           gating
+
+# S.11: no call made a directory in a root, and the walk's text said its
+# start's lookup followed no symlink, where openat followed every one but
+# the last
+SEC-fs-2                gating
+SEC-fs-3                gating
+
+# S.9: the bounds the loader took from the file, the span of its PT_LOADs
+# and the symbol count, held to its own mapping
+SEC-loader-1            gating
+SEC-loader-2            gating
+
+# S.12: lc_userns_set_maps by a pid, which maps whatever process holds the
+# pid at the time, and lc_userns_set_maps_pidfd, which maps only the
+# process its pidfd refers to
+SEC-fs-6                gating
+
+# C.1: the substring search, whose work grew as the length of the haystack
+# times the length of the needle
+SEC-parsers-3           gating

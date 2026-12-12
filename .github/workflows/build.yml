@@ -28,7 +28,10 @@ jobs:
   # built. Each cell also reports, as notices, the numbers README.md and
   # docs/index.html quote: the test totals, and in tiny the size of
   # build/hello, which then fails the cell when it is over 2 KB, the
-  # ceiling of ci/size-ceiling.sh.
+  # ceiling of ci/size-ceiling.sh, or when it is not a static executable.
+  # The cells build both kinds of program: debug, release and ubsan link
+  # static PIEs, configure's default from 0.2.2, and tiny and "release
+  # --no-pie" static executables.
   x86_64:
     name: x86_64 gcc ${{ matrix.gcc }} ${{ matrix.mode }}
     runs-on: ubuntu-24.04
@@ -37,11 +40,15 @@ jobs:
       fail-fast: false
       matrix:
         gcc: [13, 14]
-        # "release --pie" is release with its programs linked as static
-        # PIEs, configure's --pie: each enters at _start_pie, which
-        # relocates it (src/reloc.c), and test_pie checks that two runs
-        # load at different bases.
-        mode: [debug, release, tiny, ubsan, release --pie]
+        # "release --no-pie" is release with its programs linked as static
+        # executables at fixed addresses, configure's --no-pie, as tiny's
+        # are and as lightc.pc's libs_nopie link: each enters at _start,
+        # and test_pie checks that it is an ET_EXEC with no dynamic
+        # section, at the addresses of its file in every run. The other
+        # modes link static PIEs, which enter at _start_pie, which
+        # relocates them (src/reloc.c), and there test_pie checks that two
+        # runs load at different bases.
+        mode: [debug, release, tiny, ubsan, release --no-pie]
     env:
       CC: gcc-${{ matrix.gcc }}
     steps:
@@ -125,11 +132,18 @@ jobs:
           exit 0
       # In tiny, build/hello against the ceiling of ci/size-ceiling.sh, 2 KB:
       # a commit that grows hello past it fails the job, and the script says
-      # what the ceiling is for. Like the step above, it also runs when an
-      # earlier step failed.
+      # what the ceiling is for. tiny links static executables, whatever the
+      # other modes' default (TINY_PIE_DEFAULT in configure), and the
+      # ceiling is that of one: hello must be an ET_EXEC. Like the step
+      # above, it also runs when an earlier step failed.
       - name: Check tiny hello against its size ceiling
         if: ${{ !cancelled() && matrix.mode == 'tiny' }}
-        run: sh ci/size-ceiling.sh build/hello
+        run: |
+          sh ci/size-ceiling.sh build/hello
+          if ! readelf -h build/hello | grep -q 'Type: *EXEC '; then
+            echo "::error title=Tiny hello kind::build/hello is not a static executable (ET_EXEC), which tiny links"
+            exit 1
+          fi
       # test_bpf's device programs need root, which loading one takes:
       # ninja test runs as the runner's user, so those cases skip there, and
       # this runs the suite again under sudo, where no case may skip. Each
@@ -153,6 +167,24 @@ jobs:
         run: |
           set -o pipefail
           ninja regress 2>&1 | tee build/regress.log
+      # fds 0, 1 and 2 of a set-id program (tests/setid_fds.sh), which only
+      # a set-id exec shows: build/setid_fds, run with them closed, must
+      # find AT_SECURE 0 and them still closed at main; a copy of it owned
+      # by root with the set-user-id bit, which sudo makes, and one with
+      # the set-group-id bit and a group of the runner's other than its
+      # own, each run with them closed, must find AT_SECURE 1, fd 0 open on
+      # /dev/full and fds 1 and 2 on /dev/null, as _start opens them, and
+      # their first open at fd 3 or above. The exit status of each run says
+      # which check failed, and the script says it in words. It fails where
+      # build/ is on a nosuid mount, which would make the set-id bits do
+      # nothing; the setgid run skips, exiting 77, only where the runner is
+      # in no other group. This also runs when a step above failed.
+      - name: Check fds 0 to 2 of a set-id program
+        if: ${{ !cancelled() }}
+        run: |
+          ninja build/setid_fds
+          sh tests/setid_fds.sh setuid
+          sh tests/setid_fds.sh setgid || [ $? -eq 77 ]
       # The examples that check their own results, and lightio_test: a
       # failed check makes its program exit 1 (see examples/checks.h).
       # heap.example skips its heap_pages_reclaimed check in release and
@@ -188,10 +220,11 @@ jobs:
       # ci/consumer.sh, which the pkg-config consumer job runs on a release
       # install, here on this cell's mode: an install's flags link with
       # --gc-sections, so in every mode hello must keep its .lightc_abi and
-      # fail to link against another minor version's library, with
-      # lightc.ld and lightc-tiny.ld, link no heap.o or memory.o, and make
-      # no system call but write and exit_group; and the startup hooks of
-      # _start must be linked wherever what they set is read. The
+      # fail to link against another minor version's library, with each of
+      # the four linker scripts, link no heap.o or memory.o, and make no
+      # system call but write and exit_group, and as a static PIE, which
+      # lightc.pc's Libs link, the mprotect of its RELRO; and the startup
+      # hooks of _start must be linked wherever what they set is read. The
       # intrinsics job checks the other compilers. This also runs when a
       # step above failed.
       - name: Install and build consumers with pkg-config
@@ -367,8 +400,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # "debug --pie": debug's programs as static PIEs, as on x86_64.
-        mode: [debug, release, debug --pie]
+        # debug and release link static PIEs, the default, and "debug
+        # --no-pie" debug's programs as static executables, as on x86_64.
+        mode: [debug, release, debug --no-pie]
     steps:
       - uses: actions/checkout@v5
       # lld links the test plugin relr.so: GNU ld 2.42 ignores
@@ -447,6 +481,15 @@ jobs:
             echo "A gating regress program skipped a test."
             exit 1
           fi
+      # As in the x86_64 cells, on arm64: fds 0 to 2 of a set-id copy of
+      # build/setid_fds, run with them closed. The aarch64-qemu job cannot
+      # run this, as qemu-user ignores the set-id bits.
+      - name: Check fds 0 to 2 of a set-id program
+        if: ${{ !cancelled() }}
+        run: |
+          ninja build/setid_fds
+          sh tests/setid_fds.sh setuid
+          sh tests/setid_fds.sh setgid || [ $? -eq 77 ]
       # As in the x86_64 cells: the hangs that the fork stress test looks
       # for are the native arm64 runner's to show. No test may skip here.
       - name: Run the fork stress test
@@ -586,7 +629,9 @@ jobs:
       # sets up the cross build. Debug, so lightc's safety checks run; the
       # aarch64-cross job builds release and tiny. This builds the default
       # target, as the other jobs do, and the suites, with the plugins
-      # test_library loads.
+      # test_library loads. The programs are static PIEs, configure's
+      # default, as a program on lightc is; the native job's "debug
+      # --no-pie" runs them as static executables.
       - name: Build (aarch64 debug)
         run: |
           CC=aarch64-linux-gnu-gcc ./configure debug
@@ -638,8 +683,15 @@ jobs:
       # The gating regress programs run as the suites do: those of the async
       # ring's and lightio's defects need io_uring, and LOG-ts-uninit
       # seccomp, so each of their tests skips, and so do HEAP-fork-locks's,
-      # whose forks qemu-user 8.2 hangs (ci/qemu-skips.txt says how). Each
-      # such program is in LIGHTC_TEST_ALLOW_SKIP, which lets it skip every
+      # whose forks qemu-user 8.2 hangs (ci/qemu-skips.txt says how), and
+      # SEC-fs-1's, of a write in a root, SEC-fs-2's, of directories made in
+      # one, and SEC-fs-3's, of a walk in one, which need openat2, which
+      # qemu-user 8.2 does not have, and SEC-startup-1's, SEC-startup-2's
+      # and SEC-fs-12's, of the uses of /proc, and SEC-fs-6's, of a pid taken
+      # over, which need a sandbox's namespaces or a seccomp filter, and
+      # SEC-parsers-3's, whose bound on the search's CPU time would be the
+      # emulator's. Each such program is in
+      # LIGHTC_TEST_ALLOW_SKIP, which lets it skip every
       # test, and ci/qemu-skips.txt lists them as regress/<id>. The
       # SKIP: lines of each program must equal the count there, so any other
       # program that skips fails the step. Their output stays out of
@@ -648,7 +700,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: |
           set -o pipefail
-          LIGHTC_TEST_ALLOW_SKIP="async-1 async-2 xm-wait-swallows-errors LIO-coro-stack-align lio-3 LOG-ts-uninit NET-uring-sigpipe lio-4 v-lio-noserver-spin HEAP-fork-locks lio-1 lio-5 lio-2 xm-destroy-inflight-unmap LIO-shutdown-leak HEAP-reclaim-thrash HEAP-large-retention" ninja regress 2>&1 | tee build/regress.log
+          LIGHTC_TEST_ALLOW_SKIP="async-1 async-2 xm-wait-swallows-errors LIO-coro-stack-align lio-3 LOG-ts-uninit NET-uring-sigpipe lio-4 v-lio-noserver-spin HEAP-fork-locks lio-1 lio-5 lio-2 xm-destroy-inflight-unmap LIO-shutdown-leak HEAP-reclaim-thrash HEAP-large-retention SEC-fs-1 SEC-startup-1 SEC-startup-2 SEC-fs-12 SEC-fs-2 SEC-fs-3 SEC-fs-6 SEC-parsers-3" ninja regress 2>&1 | tee build/regress.log
           awk '/^--- build\/regress\/[A-Za-z0-9-]* ---$/ { prog = $2; sub(/^build\//, "", prog); next }
                /^[ \t]*SKIP:/ { skips[prog]++ }
                END { for (p in skips) print p, skips[p] }' build/regress.log | sort > build/regress-skips.actual
@@ -718,9 +770,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ninja-build gcc gcc-aarch64-linux-gnu
       # Ubuntu's own strip and objcopy handle only x86_64, so these links pass
       # only with the aarch64-linux-gnu- tools configure takes from CC's
-      # prefix. Each mode builds the default target and the suites. Every
-      # suite must then be an aarch64 binary with no symbol table, and in
-      # tiny mode with no section headers, and every binary must pass
+      # prefix. Each mode builds the default target and the suites, of both
+      # kinds: release links static PIEs, configure's default, and tiny
+      # static executables. Every suite must then be an aarch64 binary of
+      # its mode's kind, a DYN or an EXEC, with no symbol table, and in tiny
+      # mode with no section headers, and every binary must pass
       # ci/elfcheck.sh. A mode that fails elfcheck fails the step only after
       # the other mode is built and checked too.
       - name: Build (aarch64 release and tiny)
@@ -731,8 +785,13 @@ jobs:
             CC=aarch64-linux-gnu-gcc ./configure "$mode"
             grep -qx 'arch = aarch64' build.ninja
             ninja all tests
+            case $mode in
+              tiny) kind=EXEC what="static executable" ;;
+              *)    kind=DYN what="static PIE" ;;
+            esac
             for t in $(sed -n 's/^build tests: phony //p' build.ninja | sed 's/\$builddir/build/g'); do
               readelf -h "$t" | grep -q 'Machine: *AArch64$' || { echo "$t is not an aarch64 binary"; exit 1; }
+              readelf -h "$t" | grep -q "Type: *$kind " || { echo "$t is not an ET_$kind, a $what, as $mode links"; exit 1; }
               if [ "$mode" = tiny ]; then
                 readelf -h "$t" | grep -q 'Number of section headers: *0$' || { echo "$t still has section headers"; exit 1; }
               elif readelf -S "$t" | grep -q '\.symtab'; then
@@ -740,7 +799,7 @@ jobs:
                 exit 1
               fi
             done
-            echo "$mode: every suite is a stripped aarch64 binary"
+            echo "$mode: every suite is a stripped aarch64 $what"
             sh ci/elfcheck.sh build || elfcheck_failed="$elfcheck_failed $mode"
           done
           if [ -n "$elfcheck_failed" ]; then
@@ -878,13 +937,15 @@ jobs:
         run: |
           ./configure
           ninja api-check
-      # AGENTS.md tells people and agents how to work on lightc: a path,
-      # ninja target, configure mode, function or macro it names that no
-      # longer exists fails this step, which reads api/decls.txt for the
+      # skills/lightc/SKILL.md tells an AI agent how to build a program on
+      # lightc, and CONTRIBUTING.md tells people and agents how to change
+      # it: a path, header, ninja target, configure mode, function or macro
+      # either names that no longer exists, or a skill frontmatter that is
+      # not valid, fails this step, which reads api/decls.txt for the
       # functions.
-      - name: Check that AGENTS.md names only what exists
+      - name: Check that the skill and CONTRIBUTING.md name only what exists
         if: ${{ !cancelled() }}
-        run: sh ci/agents-check.sh
+        run: sh ci/names-check.sh
 
   pkg-config-consumer:
     name: pkg-config consumer (install + link)
@@ -897,9 +958,11 @@ jobs:
       - name: Configure (release)
         run: ./configure release
       # Installs into a temporary DESTDIR, then builds with only the installed
-      # lightc.pc's flags: hello must be a static EXEC that passes
-      # ci/elfcheck.sh, runs and exits 0, and a thread_local program must
-      # fail to link. It also checks the ABI guard: hello must not link
+      # lightc.pc's flags: their Libs must be libs_pie, and hello linked with
+      # them a static PIE, a DYN that enters at _start_pie, and linked with
+      # libs_nopie a static EXEC, each of which passes ci/elfcheck.sh, runs
+      # and exits 0, and a thread_local program must fail to link with
+      # either. It also checks the ABI guard: hello must not link
       # against a liblightc.a of another minor version, a program with the
       # other NDEBUG must agree on lc_arena, a -DLC_STATS other than the
       # install's must stop at its config.h, and a -fPIC plugin built with

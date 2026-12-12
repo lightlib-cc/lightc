@@ -4,6 +4,7 @@
 #include <lightc/string.h>
 #include <lightc/memory.h>   /* lc_runtime_page_size */
 #include "kernel.h"          /* Elf64_*, and the ELF constants PT_*, DT_*, R_* ... */
+#include "io_internal.h"     /* lc_io_open_regular */
 
 /* ========================================================================
  * Library struct
@@ -47,6 +48,13 @@ struct lc_library {
     size_t      fini_array_count;
     void       (*init_func)(void);
     void       (*fini_func)(void);
+
+    /* The number of symbols, which count_symbols finds once as the library
+     * is loaded and holds to what the file's bytes hold: every walk of the
+     * symbol table, and of a hash table's chains, takes at most this many
+     * steps. 0 only where the library has no hash table, or no symbol
+     * table: a hash table that counts none fails the load. */
+    size_t      symbol_count;
 };
 
 /* ========================================================================
@@ -192,9 +200,6 @@ static int32_t validate_elf_header(const Elf64_Ehdr *ehdr) {
 /* ========================================================================
  * Relocation processing
  * ======================================================================== */
-
-/* Forward declaration — defined in the symbol lookup section below. */
-static size_t get_symbol_count(lc_library *lib);
 
 /* Resolve a relocation's symbol index to an in-bounds symbol pointer, or NULL.
  * Index 0 is STN_UNDEF (no symbol). Any index that falls outside the symbol
@@ -392,7 +397,7 @@ static bool process_relr_table(lc_library *lib) {
 /* RELR first: it holds only relative relocations, which the others do not
  * read. Returns 0, or the error of the first entry that failed. */
 static int32_t process_relocations(lc_library *lib) {
-    size_t sym_count = get_symbol_count(lib);
+    size_t sym_count = lib->symbol_count;
     if (lib->relr && !process_relr_table(lib)) return LC_ERR_RELOC_FAILED;
     int32_t error = LC_OK;
     if (lib->rela) error = process_rela_table(lib, lib->rela, lib->rela_count, sym_count);
@@ -403,6 +408,12 @@ static int32_t process_relocations(lc_library *lib) {
 
 /* ========================================================================
  * Symbol lookup
+ *
+ * Every walk of the symbol table, and of a hash table's chains, takes at
+ * most lib->symbol_count steps, a count found once as the library is
+ * loaded (count_symbols) and held to what the file's bytes hold. So a
+ * lookup ends whatever numbers the tables hold: a chain that loops, or
+ * that has no end, is given up at the count.
  * ======================================================================== */
 
 /* GNU hash function (djb2-style, used by DT_GNU_HASH). */
@@ -426,60 +437,75 @@ static uint32_t gnu_hash_function(const char *name) {
  *
  * Chain values have bit 0 set on the last entry in the chain.
  */
-static const Elf64_Sym *find_symbol_with_gnu_hash(lc_library *lib, const char *name) {
-    uint32_t *hash_table = lib->gnu_hash;
+
+/* The parts of the GNU hash table that a lookup and the count read. */
+typedef struct {
+    uint32_t        nbuckets;
+    uint32_t        symndx;     /* the first symbol the chains hold */
+    const uint32_t *buckets;    /* nbuckets words, all in the mapping */
+    const uint32_t *chains;     /* chains[i] is symbol symndx + i's */
+} gnu_hash_table;
+
+/* Fill *table from lib->gnu_hash. False for a table whose header or
+ * buckets do not lie wholly in the mapping, or that has no bucket. The
+ * chains have one word for each symbol from symndx on, as many as the
+ * symbol count gives, so each word is checked as it is read. */
+static bool gnu_hash_parts(const lc_library *lib, gnu_hash_table *table) {
+    const uint32_t *header = lib->gnu_hash;
 
     /* The 4-word header must itself be readable before we trust its fields. */
-    if (!region_in_bounds(lib, hash_table, 4 * sizeof(uint32_t))) return NULL;
+    if (!region_in_bounds(lib, header, 4 * sizeof(uint32_t))) return false;
 
-    uint32_t nbuckets  = hash_table[0];
-    uint32_t symndx    = hash_table[1];
-    uint32_t maskwords = hash_table[2];
-    /* hash_table[3] is shift2, used for Bloom filter — we skip Bloom check */
+    uint32_t nbuckets  = header[0];
+    uint32_t maskwords = header[2];
+    /* header[3] is shift2, used for Bloom filter — we skip Bloom check */
 
     /* nbuckets == 0 would divide by zero; oversized counts would overflow the
      * pointer math below. Cap both against the mapping before using them. */
-    if (nbuckets == 0) return NULL;
-    if ((uint64_t)maskwords * sizeof(uint64_t) > lib->total_size) return NULL;
-    if ((uint64_t)nbuckets * sizeof(uint32_t) > lib->total_size) return NULL;
+    if (nbuckets == 0) return false;
+    if ((uint64_t)maskwords * sizeof(uint64_t) > lib->total_size) return false;
+    if ((uint64_t)nbuckets * sizeof(uint32_t) > lib->total_size) return false;
 
-    /* Bloom filter: 64-bit words start at &hash_table[4] */
-    uint64_t *bloom = (uint64_t *)&hash_table[4];
+    /* The Bloom filter's 64-bit words start at header[4], and the buckets
+     * follow them; the chains follow the buckets. */
+    const uint32_t *buckets = (const uint32_t *)((const uint64_t *)&header[4] + maskwords);
+    if (!region_in_bounds(lib, buckets, (uint64_t)nbuckets * sizeof(uint32_t))) return false;
 
-    /* Buckets follow the Bloom filter */
-    uint32_t *buckets = (uint32_t *)(bloom + maskwords);
-    if (!region_in_bounds(lib, buckets, (uint64_t)nbuckets * sizeof(uint32_t))) return NULL;
+    table->nbuckets = nbuckets;
+    table->symndx   = header[1];
+    table->buckets  = buckets;
+    table->chains   = buckets + nbuckets;
+    return true;
+}
 
-    /* Chains follow the buckets; length is unknown, so each access is bounded. */
-    uint32_t *chains = buckets + nbuckets;
+static const Elf64_Sym *find_symbol_with_gnu_hash(lc_library *lib, const char *name) {
+    gnu_hash_table table;
+    if (!gnu_hash_parts(lib, &table)) return NULL;
 
     uint32_t hash = gnu_hash_function(name);
 
     /* Bloom filter check (optional, skip for simplicity — go straight to bucket) */
 
-    uint32_t bucket_idx = hash % nbuckets;
-    uint32_t sym_idx = buckets[bucket_idx];
-
-    if (sym_idx == 0) return NULL; /* empty bucket */
-    if (sym_idx < symndx) return NULL; /* shouldn't happen */
+    uint64_t index = table.buckets[hash % table.nbuckets];
+    if (index == 0) return NULL;            /* empty bucket */
+    if (index < table.symndx) return NULL;  /* shouldn't happen */
 
     const char *str_end = lib->strtab + lib->strtab_size;
-
-    /* Walk the chain. It only goes forward, and the index is 64-bit so it
-     * cannot wrap back to the start of the chains: a walk that never meets
-     * an end marker leaves the mapping and stops. */
-    uint64_t chain_idx = sym_idx - symndx;
     uint32_t hash1 = hash | 1; /* set bit 0 for comparison (chains store hash with bit 0 as end marker) */
 
-    for (;;) {
-        /* Stop if the chain runs past the mapping (missing terminator). */
-        if (!region_in_bounds(lib, &chains[chain_idx], sizeof(uint32_t))) break;
-        uint32_t chain_val = chains[chain_idx];
+    /* Walk the chain, one word for each symbol from the bucket's first,
+     * until a word with bit 0 set. The index is 64-bit, so it cannot wrap
+     * back to the start of the chains, and it stops at the symbol count:
+     * the walk takes at most that many steps, whatever the words hold. */
+    for (; index < lib->symbol_count; index++) {
+        const uint32_t *word = &table.chains[index - table.symndx];
+        if (!region_in_bounds(lib, word, sizeof(*word))) break;
+        uint32_t chain_val = *word;
 
         /* Compare hashes (ignoring bit 0 which is the end-of-chain marker) */
         if ((chain_val | 1) == hash1) {
             /* Hash matches — compare the actual name */
-            Elf64_Sym *sym = &lib->symtab[symndx + chain_idx];
+            const Elf64_Sym *sym = &lib->symtab[index];
             if (region_in_bounds(lib, sym, sizeof(*sym)) &&
                 sym->st_name < lib->strtab_size &&
                 str_equal_bounded(lib->strtab + sym->st_name, str_end, name) &&
@@ -490,7 +516,6 @@ static const Elf64_Sym *find_symbol_with_gnu_hash(lc_library *lib, const char *n
 
         /* Bit 0 set means end of chain */
         if (chain_val & 1) break;
-        chain_idx++;
     }
 
     return NULL;
@@ -503,24 +528,27 @@ static const Elf64_Sym *find_symbol_with_elf_hash(lc_library *lib, const char *n
     if (!region_in_bounds(lib, hash_table, 2 * sizeof(uint32_t))) return NULL;
 
     uint32_t nbucket = hash_table[0];
-    uint32_t nchain  = hash_table[1]; /* also the number of symbols */
+    uint32_t nchain  = hash_table[1]; /* the number of symbols, as the file gives it */
     if (nbucket == 0) return NULL;    /* would divide by zero */
     if ((uint64_t)nbucket * sizeof(uint32_t) > lib->total_size) return NULL;
 
     uint32_t *buckets = &hash_table[2];
     if (!region_in_bounds(lib, buckets, (uint64_t)nbucket * sizeof(uint32_t))) return NULL;
-    uint32_t *chains  = &hash_table[2 + nbucket];
+    uint32_t *chains  = buckets + nbucket;
 
     const char *str_end = lib->strtab + lib->strtab_size;
 
     uint32_t hash = elf_hash_function(name);
     uint32_t idx = buckets[hash % nbucket];
 
-    /* Bound the walk: a valid chain index is < nchain, each chain slot must
-     * be readable, and a valid chain visits each of the nchain symbols at
-     * most once, so a longer walk is a chain that loops. Any guard failing
-     * means a malformed table — stop. */
-    for (uint32_t steps = 0; idx != 0 && idx < nchain && steps < nchain; steps++) {
+    /* Bound the walk: a valid chain index is below nchain and below the
+     * symbol count, each chain slot must be readable, and a valid chain
+     * visits each symbol at most once, so a walk longer than the smaller
+     * of the two is a chain that loops. nchain is the file's, up to
+     * 2^32 - 1; the count is held to the symbols the file holds. Any guard
+     * failing means a malformed table — stop. */
+    uint64_t limit = nchain < lib->symbol_count ? nchain : lib->symbol_count;
+    for (uint64_t steps = 0; idx != 0 && idx < limit && steps < limit; steps++) {
         Elf64_Sym *sym = &lib->symtab[idx];
         if (!region_in_bounds(lib, sym, sizeof(*sym))) break;
         if (sym->st_name < lib->strtab_size &&
@@ -534,59 +562,104 @@ static const Elf64_Sym *find_symbol_with_elf_hash(lc_library *lib, const char *n
     return NULL;
 }
 
-/* Determine the total number of symbols using available hash tables.
- * With DT_HASH: nchain gives exact count.
- * With DT_GNU_HASH: walk buckets/chains to find the highest symbol index. */
-static size_t get_symbol_count(lc_library *lib) {
-    if (lib->elf_hash) {
-        if (!region_in_bounds(lib, lib->elf_hash, 2 * sizeof(uint32_t))) return 0;
-        return lib->elf_hash[1]; /* nchain */
+/* The number of the file's bytes from the object's virtual address `vaddr`
+ * to the end of those of the PT_LOAD that holds it, or 0 where no PT_LOAD's
+ * file bytes hold it. Step 6 copied each PT_LOAD's file bytes into the
+ * mapping, within its bounds, so all of these lie in the mapping. */
+static uint64_t file_bytes_at(const Elf64_Phdr *phdrs, uint16_t phnum, uint64_t vaddr) {
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || vaddr < phdrs[i].p_vaddr) continue;
+        uint64_t into = vaddr - phdrs[i].p_vaddr;
+        if (into < phdrs[i].p_filesz) return phdrs[i].p_filesz - into;
     }
-
-    if (lib->gnu_hash) {
-        uint32_t *hash_table = lib->gnu_hash;
-        if (!region_in_bounds(lib, hash_table, 4 * sizeof(uint32_t))) return 0;
-
-        uint32_t nbuckets  = hash_table[0];
-        uint32_t symndx    = hash_table[1];
-        uint32_t maskwords = hash_table[2];
-
-        if (nbuckets == 0) return 0;
-        if ((uint64_t)maskwords * sizeof(uint64_t) > lib->total_size) return 0;
-        if ((uint64_t)nbuckets * sizeof(uint32_t) > lib->total_size) return 0;
-
-        uint64_t *bloom = (uint64_t *)&hash_table[4];
-        uint32_t *buckets = (uint32_t *)(bloom + maskwords);
-        if (!region_in_bounds(lib, buckets, (uint64_t)nbuckets * sizeof(uint32_t))) return 0;
-        uint32_t *chains  = buckets + nbuckets;
-
-        /* Find the highest occupied bucket */
-        uint32_t max_sym = symndx;
-        for (uint32_t i = 0; i < nbuckets; i++) {
-            if (buckets[i] > max_sym) {
-                max_sym = buckets[i];
-            }
-        }
-
-        if (max_sym < symndx) return symndx; /* no symbols in hash */
-
-        /* Walk the chain from max_sym to find the terminator, bounded so a
-         * chain with no terminator cannot run off the end of the mapping. */
-        uint32_t chain_idx = max_sym - symndx;
-        while (region_in_bounds(lib, &chains[chain_idx], sizeof(uint32_t)) &&
-               !(chains[chain_idx] & 1)) {
-            chain_idx++;
-        }
-        /* Total symbols = symndx + chain_idx + 1 */
-        return symndx + chain_idx + 1;
-    }
-
     return 0;
 }
 
-/* Look up a symbol by linear scan of the symbol table. */
+/* The object's virtual address of `p`, an address in the mapping. */
+static uint64_t object_address(const lc_library *lib, const void *p) {
+    return (uint64_t)((uintptr_t)p - lib->bias);
+}
+
+/*
+ * The number of symbols, found once as the library is loaded: DT_HASH's
+ * nchain, or with DT_GNU_HASH alone one past the end of the last chain,
+ * the one that starts at the highest bucket. Either is held to `fit`, the
+ * number of Elf64_Sym from DT_SYMTAB to the end of the file's bytes of the
+ * PT_LOAD that holds it, which lie in the mapping. Past a PT_LOAD's file
+ * bytes its memory is zeros, where a symbol would be undefined and have no
+ * name, which no lookup or relocation can use; a symbol table is always in
+ * the file. So a count past that, as an nchain of 2^32 - 1 or a chain with
+ * no end, is cut to it, and every walk the count bounds costs at most what
+ * the file gave, not the size of the mapping, however large the file's
+ * p_memsz makes it.
+ *
+ * The GNU table's buckets must lie in the file's bytes as well, as the
+ * walk over them that finds the highest is as long as they are. The walk
+ * of the last chain has a 64-bit index, which cannot wrap back to the
+ * start of the chains, and stops at `fit`: a chain that runs out of the
+ * mapping first gives the symbols before it.
+ *
+ * Sets *count and gives true, or gives false, for which the load fails
+ * with LC_ERR_MALFORMED_ELF, where no valid object gives what it found: a
+ * symbol table of which the file's bytes hold no whole symbol; a
+ * DT_GNU_HASH table with no bucket, or whose buckets do not lie in the
+ * file's bytes; or a count of 0 from a hash table, which always counts
+ * symbol 0. Without a hash table the count is 0, as nothing then says how
+ * many symbols there are, and 0 means that alone: reloc_symbol takes it as
+ * a table of unknown size.
+ */
+static bool count_symbols(const lc_library *lib, const Elf64_Phdr *phdrs, uint16_t phnum,
+                          size_t *count_out) {
+    *count_out = 0;
+    if (!lib->symtab) return true;
+    uint64_t fit = file_bytes_at(phdrs, phnum, object_address(lib, lib->symtab)) / sizeof(Elf64_Sym);
+    if (fit == 0) return false;
+    uint64_t count;
+
+    if (lib->elf_hash) {
+        if (!region_in_bounds(lib, lib->elf_hash, 2 * sizeof(uint32_t))) return false;
+        count = lib->elf_hash[1];
+    } else if (lib->gnu_hash) {
+        gnu_hash_table table;
+        if (!gnu_hash_parts(lib, &table) ||
+            (uint64_t)table.nbuckets * sizeof(uint32_t) >
+                file_bytes_at(phdrs, phnum, object_address(lib, table.buckets)))
+            return false;
+
+        uint64_t last = 0;   /* the highest bucket: the first symbol of the last chain */
+        for (uint32_t b = 0; b < table.nbuckets; b++)
+            if (table.buckets[b] > last) last = table.buckets[b];
+
+        if (last == 0 || last < table.symndx) {
+            count = table.symndx;   /* every chain is empty */
+        } else {
+            count = fit;            /* unless the chain ends before it */
+            for (uint64_t index = last; index < fit; index++) {
+                const uint32_t *word = &table.chains[index - table.symndx];
+                if (!region_in_bounds(lib, word, sizeof(*word))) {
+                    count = index;
+                    break;
+                }
+                if (*word & 1) {    /* bit 0 set: the last of its chain */
+                    count = index + 1;
+                    break;
+                }
+            }
+        }
+    } else {
+        return true;
+    }
+
+    if (count > fit) count = fit;
+    if (count == 0) return false;
+    *count_out = (size_t)count;
+    return true;
+}
+
+/* Look up a symbol by linear scan of the symbol table, of its
+ * lib->symbol_count symbols. */
 static const Elf64_Sym *find_symbol_linear_scan(lc_library *lib, const char *name) {
-    size_t sym_count = get_symbol_count(lib);
+    size_t sym_count = lib->symbol_count;
     const char *str_end = lib->strtab + lib->strtab_size;
 
     for (size_t i = 1; i < sym_count; i++) { /* skip index 0 (STN_UNDEF) */
@@ -623,7 +696,7 @@ static bool name_has_prefix(const char *name, const char *end, const char *prefi
 static bool embeds_lightc(lc_library *lib) {
     static const char *const prefixes[] = { "lc_heap_", "lc_tls_", "lc_tcb_", "lc_abi_" };
     if (!lib->symtab || !lib->strtab) return false;
-    size_t count = get_symbol_count(lib);
+    size_t count = lib->symbol_count;
     const char *str_end = lib->strtab + lib->strtab_size;
     for (size_t i = 1; i < count; i++) {
         const Elf64_Sym *sym = &lib->symtab[i];
@@ -636,14 +709,80 @@ static bool embeds_lightc(lc_library *lib) {
 }
 
 /* ========================================================================
+ * Page protections
+ * ======================================================================== */
+
+/* Step 10 of lc_library_open: give each PT_LOAD its protection over the
+ * whole pages it touches, then make PT_GNU_RELRO's whole pages read-only.
+ * Each page range must lie in the mapping, [0, total_size) from its base,
+ * or the load fails with LC_ERR_MALFORMED_ELF before that range is
+ * protected: mprotect at an address outside it would change whatever the
+ * program has mapped there. `min_vaddr` is the span's start, on a page
+ * boundary. Returns 0, that, or the kernel's errno from mprotect. */
+static int32_t protect_segments(const lc_library *lib, const Elf64_Phdr *phdrs, uint16_t phnum,
+                                uint64_t min_vaddr) {
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD) continue;
+
+        /* Step 4 took the span over every PT_LOAD, and refused one whose
+         * end rounds up past 2^64, so this holds for each: no file can give
+         * a PT_LOAD outside the span. It is checked here all the same, as
+         * this is where a page range outside it would do harm. The segment
+         * lies in [0, total_size), so its whole pages do: total_size is a
+         * multiple of the page. */
+        uint64_t seg_start = phdrs[i].p_vaddr - min_vaddr;
+        if (phdrs[i].p_vaddr < min_vaddr || seg_start > lib->total_size ||
+            phdrs[i].p_memsz > lib->total_size - seg_start)
+            return LC_ERR_MALFORMED_ELF;
+
+        uint64_t page_start = PAGE_ALIGN_DOWN(seg_start);
+        uint64_t page_end   = PAGE_ALIGN_UP(seg_start + phdrs[i].p_memsz);
+
+        lc_sysret ret = lc_kernel_protect_memory(lib->base + page_start, (size_t)(page_end - page_start),
+                                                 prot_from_elf_flags(phdrs[i].p_flags));
+        if (ret < 0) return (int32_t)-ret;
+    }
+
+    /* PT_GNU_RELRO, which holds the GOT and the other data that only
+     * relocation writes, is read-only from here on. This protects the whole
+     * pages it covers, from its start's page to its end's: a partial page
+     * at its end keeps the protection of its PT_LOAD, and a RELRO of less
+     * than a page protects nothing and is passed over. It is no PT_LOAD,
+     * so the span does not take it in: one whose end passes 2^64, or whose
+     * pages reach outside the span, is refused. */
+    for (uint16_t i = 0; i < phnum; i++) {
+        if (phdrs[i].p_type != PT_GNU_RELRO) continue;
+
+        uint64_t relro_end;
+        if (__builtin_add_overflow(phdrs[i].p_vaddr, phdrs[i].p_memsz, &relro_end))
+            return LC_ERR_MALFORMED_ELF;
+        uint64_t page_start = PAGE_ALIGN_DOWN(phdrs[i].p_vaddr);
+        uint64_t page_end   = PAGE_ALIGN_DOWN(relro_end);
+        if (page_end <= page_start) continue;
+        if (page_start < min_vaddr || page_end - min_vaddr > lib->total_size)
+            return LC_ERR_MALFORMED_ELF;
+
+        lc_sysret ret = lc_kernel_protect_memory(lib->base + (page_start - min_vaddr),
+                                                 (size_t)(page_end - page_start), PROT_READ);
+        if (ret < 0) return (int32_t)-ret;
+    }
+    return LC_OK;
+}
+
+/* ========================================================================
  * Public API
  * ======================================================================== */
 
 lc_result_ptr lc_library_open(const char *path) {
-    /* --- Step 1: Open the file. Its errors are the kernel's: ENOENT,
-     * EACCES, ENOTDIR and the rest; a directory opens, and its read below
-     * fails with EISDIR. --- */
-    lc_sysret fd_ret = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    /* --- Step 1: Open the file, a regular one: the open's errors are the
+     * kernel's, ENOENT, EACCES, ENOTDIR and the rest; a directory gives
+     * EISDIR, and any other file that is not regular, as a FIFO or a
+     * device, ENODEV, from the statx of what the open found, before a
+     * byte is read. The open adds O_NONBLOCK, so that it does not wait
+     * for a FIFO's writer, and O_NOCTTY and O_CLOEXEC; the fd is closed
+     * before this returns, so its O_NONBLOCK, which reads of a regular
+     * file do not heed, need not be cleared. --- */
+    lc_sysret fd_ret = lc_io_open_regular(AT_FDCWD, path, O_RDONLY, 0, NULL);
     if (fd_ret < 0) {
         return lc_err_ptr((int32_t)-fd_ret);
     }
@@ -721,8 +860,23 @@ lc_result_ptr lc_library_open(const char *path) {
             lc_kernel_close_file(fd);
             return lc_err_ptr(LC_ERR_MALFORMED_ELF);
         }
+        /* Nor may its end, rounded up to the page, pass 2^64: the span is
+         * taken from it, and the check below of two PT_LOADs on one page
+         * takes it as the end of this one's pages. That can wrap where the
+         * sum does not: a PT_LOAD at 0 of 2^64 - 1 bytes ends in the last
+         * page of the address space, and its end rounded up is 2^64, which
+         * is 0. The span would then be 0, so the reservation is unmapped
+         * whole and nothing is read into it, and step 10, which measures
+         * each PT_LOAD's pages from the span's start, would protect those
+         * of any other PT_LOAD outside the span, in whatever the program
+         * has mapped there. One that ends in the last page where the span
+         * does not wrap, as one at 2^64 - 0x800 of 0x100 bytes, would have
+         * the check below take its pages as ending at 0, and so let a
+         * PT_LOAD of another protection share its page. No linker puts a
+         * PT_LOAD in the last page; each is refused. */
         uint64_t end;
-        if (__builtin_add_overflow(phdrs[i].p_vaddr, phdrs[i].p_memsz, &end)) {
+        if (__builtin_add_overflow(phdrs[i].p_vaddr, phdrs[i].p_memsz, &end) ||
+            end > UINT64_MAX - (PAGE_SIZE - 1)) {
             lc_heap_free(phdrs);
             lc_kernel_close_file(fd);
             return lc_err_ptr(LC_ERR_MALFORMED_ELF);
@@ -733,8 +887,8 @@ lc_result_ptr lc_library_open(const char *path) {
          * leave it with the later one's, and the code or data of the other
          * would fault: an object linked for a smaller page size than the
          * kernel's, as ld -z max-page-size=4096 makes it, on a 16 KiB-page
-         * aarch64 kernel. glibc refuses such objects too. PT_LOADs come in
-         * vaddr order. */
+         * aarch64 kernel. Such an object cannot run as it was linked, so it
+         * is refused. PT_LOADs come in vaddr order. */
         int32_t prot = prot_from_elf_flags(phdrs[i].p_flags);
         if (found_load && PAGE_ALIGN_DOWN(phdrs[i].p_vaddr) < prev_page_end && prot != prev_prot) {
             lc_heap_free(phdrs);
@@ -759,9 +913,23 @@ lc_result_ptr lc_library_open(const char *path) {
         return lc_err_ptr(LC_ERR_NO_LOAD_SEG);
     }
 
-    /* Align min_vaddr down and max_vaddr up to page boundaries */
+    /* Align min_vaddr down and max_vaddr up to page boundaries. That is
+     * the span: the reservation, every bound of steps 6 to 10 and
+     * lc_library_close take it. As min_vaddr is then a multiple of the
+     * page, the span's round-up wraps only where max_vaddr's does, which
+     * the loop refused; it is checked here all the same. A span of 0 needs
+     * no sum that overflows: PT_LOADs that hold no byte, all at one
+     * address on a page boundary, give it. It maps nothing, no dynamic
+     * section can lie in it, and every bound against it holds only at its
+     * one address. Both are refused before anything is mapped. */
     min_vaddr = PAGE_ALIGN_DOWN(min_vaddr);
-    size_t total_size = (size_t)PAGE_ALIGN_UP(max_vaddr - min_vaddr);
+    uint64_t span = max_vaddr - min_vaddr;
+    if (span > UINT64_MAX - (PAGE_SIZE - 1) || PAGE_ALIGN_UP(span) == 0) {
+        lc_heap_free(phdrs);
+        lc_kernel_close_file(fd);
+        return lc_err_ptr(LC_ERR_MALFORMED_ELF);
+    }
+    size_t total_size = (size_t)PAGE_ALIGN_UP(span);
 
     /* --- Step 5: Map a single contiguous anonymous region ---
      *
@@ -797,8 +965,6 @@ lc_result_ptr lc_library_open(const char *path) {
         lc_kernel_unmap_memory((void *)region, (uintptr_t)base - region);
     if (region + reserved > (uintptr_t)base + total_size)
         lc_kernel_unmap_memory(base + total_size, region + reserved - ((uintptr_t)base + total_size));
-
-    /* Zero the entire region (MAP_ANONYMOUS should do this, but be safe for .bss) */
 
     /* --- Step 6: Read each LOAD segment into the mapped region --- */
     for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
@@ -1009,6 +1175,10 @@ lc_result_ptr lc_library_open(const char *path) {
                                        (uint64_t)lib->init_array_count * sizeof(void *))) tables_ok = false;
     if (lib->fini_array && !region_in_bounds(lib, lib->fini_array,
                                        (uint64_t)lib->fini_array_count * sizeof(void *))) tables_ok = false;
+    /* The number of symbols, which bounds every walk of the symbol table
+     * from here on, found once, now that the tables lie in the mapping. A
+     * table it cannot count is refused as the others are. */
+    if (tables_ok && !count_symbols(lib, phdrs, ehdr.e_phnum, &lib->symbol_count)) tables_ok = false;
     /* A copy of lightc of the library's own would share the host's
      * per-thread block: refused before a relocation or constructor runs. */
     if (tables_ok && !unsupported && embeds_lightc(lib)) unsupported = true;
@@ -1028,51 +1198,16 @@ lc_result_ptr lc_library_open(const char *path) {
         return lc_err_ptr(reloc_error);
     }
 
-    /* --- Step 10: Tighten page permissions now that relocations are done --- */
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type != PT_LOAD) continue;
-
-        uint64_t seg_start = phdrs[i].p_vaddr - min_vaddr;
-        uint64_t seg_end   = seg_start + phdrs[i].p_memsz;
-
-        uint64_t page_start = PAGE_ALIGN_DOWN(seg_start);
-        uint64_t page_end   = PAGE_ALIGN_UP(seg_end);
-
-        int32_t prot = prot_from_elf_flags(phdrs[i].p_flags);
-
-        lc_sysret ret = lc_kernel_protect_memory(
-            base + page_start,
-            (size_t)(page_end - page_start),
-            prot
-        );
-        if (ret < 0) {
-            lc_kernel_unmap_memory(base, total_size);
-            lc_heap_free(phdrs);
-            lc_heap_free(lib);
-            return lc_err_ptr((int32_t)-ret);
-        }
-    }
-
-    /* PT_GNU_RELRO, which holds the GOT and the other data that only
-     * relocation writes, is read-only from here on. As glibc's ld.so does,
-     * this protects the whole pages it covers: a partial page at its end
-     * keeps the protection of its PT_LOAD. */
-    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type != PT_GNU_RELRO) continue;
-
-        uint64_t relro_start = phdrs[i].p_vaddr - min_vaddr;
-        uint64_t page_start  = PAGE_ALIGN_DOWN(relro_start);
-        uint64_t page_end    = PAGE_ALIGN_DOWN(relro_start + phdrs[i].p_memsz);
-        if (page_end <= page_start || page_end > total_size) continue;
-
-        lc_sysret relro = lc_kernel_protect_memory(base + page_start, (size_t)(page_end - page_start),
-                                                   PROT_READ);
-        if (relro < 0) {
-            lc_kernel_unmap_memory(base, total_size);
-            lc_heap_free(phdrs);
-            lc_heap_free(lib);
-            return lc_err_ptr((int32_t)-relro);
-        }
+    /* --- Step 10: Tighten page permissions now that relocations are done:
+     * each PT_LOAD's, then PT_GNU_RELRO's, every page range held to the
+     * mapping (protect_segments). One outside it is refused, with the
+     * mapping unmapped and nothing left. --- */
+    int32_t protect_error = protect_segments(lib, phdrs, ehdr.e_phnum, min_vaddr);
+    if (protect_error != LC_OK) {
+        lc_kernel_unmap_memory(base, total_size);
+        lc_heap_free(phdrs);
+        lc_heap_free(lib);
+        return lc_err_ptr(protect_error);
     }
 
     lc_heap_free(phdrs);

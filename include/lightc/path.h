@@ -83,9 +83,11 @@ typedef enum {
  * taken as given, as is any symlink.
  *
  * So for an a without "..", lc_path_is_under(result, a) gives
- * LC_PATH_IS_ROOT or LC_PATH_BELOW_ROOT. The result stays under a as text;
- * a symlink inside a can still lead out of it when the result is opened,
- * which lc_openat_in prevents.
+ * LC_PATH_IS_ROOT or LC_PATH_BELOW_ROOT. The result stays under a as text
+ * only: used by name, to open, write, make a directory or mount there, it
+ * follows a's symlinks, out of a too. To stay in a, give the call a's fd
+ * and b: lc_openat_in, LC_FILE_WRITE_IN_ROOT, LC_DIRECTORY_IN_ROOT and
+ * LC_WALK_IN_ROOT of <lightc/io.h> look b up in a.
  *
  * An empty or NULL a or b gives LC_ERR_INVAL: "." names the current
  * directory, and "/" for b names a itself. buf may be a itself, to add to

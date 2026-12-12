@@ -29,9 +29,10 @@
 # timeout(1) stops it with SIGTERM, or SIGKILL when that does not end it,
 # and the script says the log has no report.
 #
-# A static executable (ET_EXEC) runs at the addresses of its file, so
-# addr2line takes those addresses as they are. A static PIE (ET_DYN, as
-# configure --pie links) runs at a base the kernel chose, which the report
+# A static executable (ET_EXEC, as tiny and configure --no-pie link) runs
+# at the addresses of its file, so addr2line takes those addresses as they
+# are. A static PIE (ET_DYN, as every other mode links) runs at a base the
+# kernel chose, which the report
 # gives as the start of the mapping, the 401000 or 55d1c0000000 of
 # "[55d1c0000000+3000]": the PIE scripts link the text segment, from the
 # ELF header on, at 0, so the address in the file of an ip, pc or lr in

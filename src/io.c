@@ -3,6 +3,7 @@
 #include <lightc/string.h>
 #include <lightc/heap.h>
 #include "kernel.h"          /* struct linux_dirent64, struct statx */
+#include "io_internal.h"     /* lc_io_open_regular, lc_io_regular */
 
 /* ========================================================================
  * Buffered Writer
@@ -325,7 +326,10 @@ lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_siz
     *out_data = NULL;
     *out_size = 0;
 
-    lc_sysret fd_ret = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC, 0);
+    /* Whatever path names: a FIFO's open waits for a writer, and a device
+     * is read as it gives. O_NOCTTY, so that a terminal's open does not
+     * make it the caller's controlling one. */
+    lc_sysret fd_ret = lc_kernel_open_file(path, O_RDONLY | O_CLOEXEC | O_NOCTTY, 0);
     if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
     int32_t fd = (int32_t)fd_ret;
 
@@ -368,6 +372,93 @@ lc_result lc_file_read_all(const char *path, uint8_t **out_data, size_t *out_siz
     return lc_ok((int64_t)len);
 }
 
+#define FILE_READ_FLAGS (LC_FILE_READ_NOFOLLOW | LC_FILE_READ_IN_ROOT)
+
+/* Each read flag means what its write twin means, with its value. */
+_Static_assert(LC_FILE_READ_NOFOLLOW == LC_FILE_WRITE_NOFOLLOW &&
+               LC_FILE_READ_IN_ROOT == LC_FILE_WRITE_IN_ROOT, "a read flag has its write twin's value");
+
+/* The first allocation of lc_file_read_all_at when the file gives no size,
+ * or 0, as /proc's do. */
+#define FILE_READ_FIRST 4096
+
+/* Read the regular file that fd is open on to its end, into a buffer of at
+ * most max_size bytes: lc_file_read_all_at once it has opened. hint is the
+ * size statx gave, or UINT64_MAX for none. Closes nothing. */
+static lc_result read_bounded(int32_t fd, uint64_t hint, size_t max_size, uint8_t **out_data,
+                              size_t *out_size) {
+    /* Not trusted, as lc_file_read_all does not: a sysfs attribute gives a
+     * page whatever it holds, and /proc's files 0. One byte more than a
+     * right one reaches the end of the file without a reallocation. */
+    size_t first = (hint == 0 || hint == UINT64_MAX) ? FILE_READ_FIRST : (size_t)hint + 1;
+    if (first > max_size) first = max_size;
+
+    uint8_t *buf = NULL;
+    size_t cap = 0, len = 0;
+    for (;;) {
+        if (len == max_size) {
+            /* The buffer never grows past max_size: one byte more, read on
+             * the stack, tells a file of exactly max_size from a larger
+             * one. With max_size 0 it is the only read, and nothing is
+             * allocated. len never reaches SIZE_MAX: the heap runs out
+             * first. */
+            uint8_t past;
+            lc_sysret n = lc_kernel_read_retry(fd, &past, 1);
+            if (n != 0) {
+                lc_heap_free(buf);
+                return lc_err(n < 0 ? (int32_t)(-n) : LC_ERR_FBIG);
+            }
+            break;
+        }
+        if (len == cap) {
+            size_t grown = cap == 0 ? first : (cap > max_size / 2 ? max_size : cap * 2);
+            lc_result_ptr g = buf == NULL ? lc_heap_allocate(grown) : lc_heap_reallocate(buf, grown);
+            if (lc_ptr_is_err(g)) {
+                lc_heap_free(buf);
+                return lc_err(LC_ERR_NOMEM);
+            }
+            buf = g.value;
+            cap = grown;
+        }
+        lc_sysret n = lc_kernel_read_retry(fd, buf + len, cap - len);
+        if (n < 0) {
+            lc_heap_free(buf);
+            return lc_err((int32_t)(-n));
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    if (len == 0) {
+        lc_heap_free(buf);
+        return lc_ok(0);
+    }
+    *out_data = buf;
+    *out_size = len;
+    return lc_ok((int64_t)len);
+}
+
+/* The open of a regular file in a root, below with the other opens in one. */
+static lc_sysret open_regular_in(int32_t root_fd, const char *path, int32_t open_flags, int32_t mode,
+                                 uint64_t *size);
+
+lc_result lc_file_read_all_at(int32_t dirfd, const char *path, int32_t flags, size_t max_size,
+                              uint8_t **out_data, size_t *out_size) {
+    *out_data = NULL;
+    *out_size = 0;
+    if (path == NULL || (flags & ~FILE_READ_FLAGS) != 0) return lc_err(LC_ERR_INVAL);
+
+    /* A regular file, or the open's error, or the refusal of what it found:
+     * nothing is read from anything else. */
+    int32_t open_flags = O_RDONLY | ((flags & LC_FILE_READ_NOFOLLOW) ? O_NOFOLLOW : 0);
+    uint64_t hint = 0;
+    lc_sysret fd_ret = (flags & LC_FILE_READ_IN_ROOT) ? open_regular_in(dirfd, path, open_flags, 0, &hint)
+                                                      : lc_io_open_regular(dirfd, path, open_flags, 0, &hint);
+    if (fd_ret < 0) return lc_err((int32_t)(-fd_ret));
+    lc_result result = read_bounded((int32_t)fd_ret, hint, max_size, out_data, out_size);
+    lc_kernel_close_file((int32_t)fd_ret);
+    return result;
+}
+
 /* --- Opening in a root, which the writes below take too --- */
 
 /* How many times lc_openat_in makes openat2 while it gives EAGAIN. */
@@ -406,6 +497,16 @@ static lc_sysret open_relative(int32_t dirfd, const char *path, int32_t open_fla
     return lc_kernel_open_file_at(dirfd, path, open_flags, mode);
 }
 
+/* lc_io_open_regular's open, made in the root dirfd is open on, as
+ * open_relative makes it: openat_in with O_NONBLOCK and O_NOCTTY, which
+ * src/file_map.c's open adds too, and the O_CLOEXEC that openat_in adds,
+ * then lc_io_regular's check of what it found. The fd of a regular file,
+ * or -errno with nothing left open. */
+static lc_sysret open_regular_in(int32_t root_fd, const char *path, int32_t open_flags, int32_t mode,
+                                 uint64_t *size) {
+    return lc_io_regular(open_relative(root_fd, path, open_flags | O_NONBLOCK | O_NOCTTY, mode, true), size);
+}
+
 /* Write the whole of data to the file that the open opened, fd_ret, or
  * fail with the open's error, and close it: lc_file_write_all, and
  * lc_file_write_all_at without LC_FILE_WRITE_ATOMIC. The caller opens, so
@@ -426,7 +527,9 @@ static lc_result file_write_opened(lc_sysret fd_ret, const void *data, size_t si
 }
 
 lc_result lc_file_write_all(const char *path, const void *data, size_t size) {
-    return file_write_opened(lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644),
+    /* O_NOCTTY, as every open of a path in lightc has it, though the
+     * kernel gives a write-only open no controlling terminal anyway. */
+    return file_write_opened(lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOCTTY, 0644),
                              data, size);
 }
 
@@ -592,10 +695,17 @@ lc_result lc_file_write_all_at(int32_t dirfd, const char *path, const void *data
         if (flags & LC_FILE_WRITE_EXISTING) return lc_err(LC_ERR_INVAL);
         return write_atomic(dirfd, path, data, size, mode, flags);
     }
-    int32_t open_flags = O_WRONLY | O_TRUNC | O_CLOEXEC;
+    int32_t open_flags = O_WRONLY | O_TRUNC;
     if (!(flags & LC_FILE_WRITE_EXISTING)) open_flags |= O_CREAT;
     if (flags & LC_FILE_WRITE_NOFOLLOW) open_flags |= O_NOFOLLOW;
-    return file_write_opened(open_relative(dirfd, path, open_flags, mode, (flags & LC_FILE_WRITE_IN_ROOT) != 0),
+    /* In a root, a regular file or the open's error, before any byte is
+     * written. Elsewhere whatever the caller's path names, as /dev/null or
+     * a FIFO of its own, with O_NOCTTY, as every open of a path in lightc
+     * has it, though the kernel gives a write-only open no controlling
+     * terminal anyway. */
+    if (flags & LC_FILE_WRITE_IN_ROOT)
+        return file_write_opened(open_regular_in(dirfd, path, open_flags, mode, NULL), data, size);
+    return file_write_opened(lc_kernel_open_file_at(dirfd, path, open_flags | O_CLOEXEC | O_NOCTTY, mode),
                              data, size);
 }
 
@@ -792,19 +902,24 @@ lc_result lc_file_stat_fd(int32_t fd, lc_file_info *info) {
  * ======================================================================== */
 
 /*
- * The type of the file at path, a symlink at its end followed, with one
- * statx that asks for the type alone and mounts no automount point: 0
- * with *type its LC_DT_*, -LC_ERR_NODATA when the filesystem did not
- * report the type, or statx's -errno.
+ * The type of the file at path, relative to dirfd, a symlink at its end
+ * followed, with one statx that asks for the type alone and mounts no
+ * automount point: 0 with *type its LC_DT_*, -LC_ERR_NODATA when the
+ * filesystem did not report the type, or statx's -errno.
  */
-static lc_sysret path_type(const char *path, uint8_t *type) {
+static lc_sysret path_type_at(int32_t dirfd, const char *path, uint8_t *type) {
     struct statx stx;
-    lc_sysret ret = lc_syscall5(SYS_statx, AT_FDCWD, (int64_t)path, AT_NO_AUTOMOUNT,
+    lc_sysret ret = lc_syscall5(SYS_statx, dirfd, (int64_t)path, AT_NO_AUTOMOUNT,
                                 LC_STATX_TYPE, (int64_t)&stx);
     if (ret < 0) return ret;
     if (!(stx.stx_mask & LC_STATX_TYPE)) return -LC_ERR_NODATA;
     *type = (uint8_t)(stx.stx_mode >> 12);
     return 0;
+}
+
+/* path_type_at of path in the current directory. */
+static lc_sysret path_type(const char *path, uint8_t *type) {
+    return path_type_at(AT_FDCWD, path, type);
 }
 
 /* Whether a lookup's error proves that nothing is at the path: no such
@@ -856,47 +971,73 @@ static lc_result create_result(int64_t made, int32_t error) {
     return (lc_result){ .value = made, .error = error };
 }
 
-/* Why mkdirat gave EEXIST for path, the last component of a
- * lc_directory_create_all: 0 when a directory is there, or a symlink to
- * one, LC_ERR_NOTDIR when a file of another type is, or statx's error, as
- * LC_ERR_NOENT for a dangling symlink. */
-static int32_t directory_is_there(const char *path) {
+/* Why mkdirat gave EEXIST for path, relative to dirfd, the last component
+ * of a lc_directory_create_all: 0 when a directory is there, or a symlink
+ * to one, LC_ERR_NOTDIR when a file of another type is, or statx's error,
+ * as LC_ERR_NOENT for a dangling symlink. */
+static int32_t directory_is_there(int32_t dirfd, const char *path) {
     uint8_t type;
-    lc_sysret ret = path_type(path, &type);
+    lc_sysret ret = path_type_at(dirfd, path, &type);
     if (ret < 0) return (int32_t)(-ret);
     return type == LC_DT_DIR ? 0 : LC_ERR_NOTDIR;
 }
 
-lc_result lc_directory_create_all(const char *path, int32_t mode) {
-    if (mode & ~07777) return lc_err(LC_ERR_INVAL);
-    size_t length = lc_string_length(path);
-    if (length == 0) return lc_err(LC_ERR_NOENT);
-    if (length >= FILE_DIR_MAX) return lc_err(LC_ERR_NAMETOOLONG);
+/* The checks of a mkdir -p's mode and path, before any system call: 0, with
+ * *length the path's, or the error. */
+static int32_t create_refused(const char *path, int32_t mode, size_t *length) {
+    if (mode & ~07777) return LC_ERR_INVAL;
+    *length = lc_string_length(path);
+    if (*length == 0) return LC_ERR_NOENT;
+    if (*length >= FILE_DIR_MAX) return LC_ERR_NAMETOOLONG;
+    return 0;
+}
 
-    /* The whole path at once: the directory is there, or its parent is. */
-    lc_sysret ret = lc_kernel_mkdirat(AT_FDCWD, path, mode);
-    if (ret == 0) return lc_ok(1);
-    if (ret == -LC_ERR_EXIST) return create_result(0, directory_is_there(path));
-    if (ret != -LC_ERR_NOENT) return lc_err((int32_t)(-ret));
-
-    /* A directory above it is missing: make each component in turn, from
-     * the first, in a copy of path cut after each in turn. The slashes at
-     * the end go, but the first: a path of slashes alone is "/", which the
-     * whole path's mkdirat finds, and which has no component to make. */
-    char prefix[FILE_DIR_MAX];
+/* path[0, length) into prefix, of FILE_DIR_MAX bytes, with a NUL, without
+ * the slashes at its end but the first: a path of slashes alone is "/",
+ * which has no component to make. Returns the length of what it copied. */
+static size_t create_prefix(char *prefix, const char *path, size_t length) {
     size_t end = length;
     while (end > 1 && path[end - 1] == '/') end--;
     lc_bytes_copy(prefix, path, end);
     prefix[end] = '\0';
+    return end;
+}
+
+/* Whether a component of the copy prefix, end bytes long, ends before at:
+ * at a slash after something that is not one, or at the end. "a//b" has
+ * two, "/a" one. */
+static bool component_ends(const char *prefix, size_t end, size_t at) {
+    return (at == end || prefix[at] == '/') && prefix[at - 1] != '/';
+}
+
+/* lc_directory_create_all of path relative to dirfd: lc_directory_create_all
+ * with AT_FDCWD, and lc_directory_create_all_at without
+ * LC_DIRECTORY_IN_ROOT. It makes no system call but mkdirat and statx. Not
+ * inlined, nor is create_all_in_root, so that lc_directory_create_all_at's
+ * frame holds neither one's copy of the path, and a call of either form
+ * takes one copy's stack, not two. */
+[[gnu::noinline]]
+static lc_result create_all_relative(int32_t dirfd, const char *path, int32_t mode) {
+    size_t length;
+    int32_t refused = create_refused(path, mode, &length);
+    if (refused) return lc_err(refused);
+
+    /* The whole path at once: the directory is there, or its parent is. */
+    lc_sysret ret = lc_kernel_mkdirat(dirfd, path, mode);
+    if (ret == 0) return lc_ok(1);
+    if (ret == -LC_ERR_EXIST) return create_result(0, directory_is_there(dirfd, path));
+    if (ret != -LC_ERR_NOENT) return lc_err((int32_t)(-ret));
+
+    /* A directory above it is missing: make each component in turn, from
+     * the first, in a copy of path cut after each in turn. */
+    char prefix[FILE_DIR_MAX];
+    size_t end = create_prefix(prefix, path, length);
     int64_t made = 0;
     for (size_t at = 1; at <= end; at++) {
-        /* A component ends at a slash after something that is not one,
-         * or at the end: "a//b" has two, "/a" one. */
-        if (at < end && prefix[at] != '/') continue;
-        if (prefix[at - 1] == '/') continue;
+        if (!component_ends(prefix, end, at)) continue;
         char kept = prefix[at];
         prefix[at] = '\0';
-        ret = lc_kernel_mkdirat(AT_FDCWD, prefix, mode);
+        ret = lc_kernel_mkdirat(dirfd, prefix, mode);
         prefix[at] = kept;
         if (ret == 0) {
             made++;
@@ -904,12 +1045,107 @@ lc_result lc_directory_create_all(const char *path, int32_t mode) {
             /* There already, or made by another meanwhile. Before the last
              * component, the next mkdirat finds what it is: ENOTDIR for a
              * file, ENOENT for a dangling symlink. */
-            if (at == end) return create_result(made, directory_is_there(prefix));
+            if (at == end) return create_result(made, directory_is_there(dirfd, prefix));
         } else {
             return create_result(made, (int32_t)(-ret));
         }
     }
     return create_result(made, 0);
+}
+
+lc_result lc_directory_create_all(const char *path, int32_t mode) {
+    /* Not lc_directory_create_all_at(AT_FDCWD, ...): that one can make
+     * openat2, openat and close, which api/syscalls.tsv would then list for
+     * this one too, as its calls are found in the sources, not by flag. */
+    return create_all_relative(AT_FDCWD, path, mode);
+}
+
+/* How lc_directory_create_all_at holds a directory: what *fd gets. In a
+ * root, openat_in adds O_CLOEXEC; it is here for the openat of flags 0. */
+#define CREATE_HELD (O_PATH | O_DIRECTORY | O_CLOEXEC)
+
+/* The flags lc_directory_create_all_at knows. */
+#define DIRECTORY_FLAGS LC_DIRECTORY_IN_ROOT
+
+/* Give held, an fd of the directory a mkdir -p made or found, to the
+ * caller in *fd, or close it when fd is NULL; value is made. */
+static lc_result create_give(int64_t made, int32_t held, int32_t *fd) {
+    if (fd != NULL) *fd = held;
+    else lc_kernel_close_file(held);
+    return create_result(made, 0);
+}
+
+/*
+ * lc_directory_create_all_at with LC_DIRECTORY_IN_ROOT: the steps its
+ * comment in <lightc/io.h> gives. parent is the fd of the directory above
+ * the next component, which the call holds, or -1 for root itself, before
+ * the first; next is the lookup of the path to that component. It holds
+ * two fds at most, and closes each but the one *fd gets. Not inlined, as
+ * create_all_relative says.
+ */
+[[gnu::noinline]]
+static lc_result create_all_in_root(int32_t root, const char *path, int32_t mode, int32_t *fd) {
+    size_t length;
+    int32_t refused = create_refused(path, mode, &length);
+    if (refused) return lc_err(refused);
+
+    /* 1. The whole path, before any mkdirat: a directory there, or why
+     * not. Without openat2 this fails, and nothing is made. */
+    lc_sysret whole = openat_in(root, path, CREATE_HELD, 0);
+    if (whole >= 0) return create_give(0, (int32_t)whole, fd);
+    if (whole != -LC_ERR_NOENT) return lc_err((int32_t)(-whole));
+
+    /* 2. Each component in turn, from the first. */
+    char prefix[FILE_DIR_MAX];
+    size_t end = create_prefix(prefix, path, length);
+    int64_t made = 0;
+    int32_t parent = -1;
+    for (size_t at = 1; at <= end; at++) {
+        if (!component_ends(prefix, end, at)) continue;
+        size_t start = at - 1;
+        while (start > 0 && prefix[start - 1] != '/') start--;
+        char kept = prefix[at];
+        prefix[at] = '\0';
+        /* One name, in the directory the last lookup found: it follows no
+         * symlink, which is there already, as a file or a directory is,
+         * or one that another process made meanwhile. */
+        if (!is_dot_entry(prefix + start)) {
+            lc_sysret ret = lc_kernel_mkdirat(parent >= 0 ? parent : root, prefix + start, mode);
+            if (ret == 0) {
+                made++;
+            } else if (ret != -LC_ERR_EXIST) {
+                if (parent >= 0) lc_kernel_close_file(parent);
+                return create_result(made, (int32_t)(-ret));
+            }
+        }
+        /* What the path to here is in the root: the directory just made,
+         * or what is there, a symlink followed in the root. A file gives
+         * ENOTDIR, a symlink dangling in the root ENOENT. */
+        lc_sysret next = openat_in(root, prefix, CREATE_HELD, 0);
+        prefix[at] = kept;
+        if (parent >= 0) lc_kernel_close_file(parent);
+        if (next < 0) return create_result(made, (int32_t)(-next));
+        parent = (int32_t)next;
+    }
+    /* A path with no component, of slashes alone, names the root, which
+     * step 1 found: never here. */
+    if (parent < 0) return create_result(made, LC_ERR_NOENT);
+    return create_give(made, parent, fd);
+}
+
+lc_result lc_directory_create_all_at(int32_t dirfd, const char *path, int32_t mode, int32_t flags,
+                                     int32_t *fd) {
+    if (fd != NULL) *fd = -1;
+    if (path == NULL || (flags & ~DIRECTORY_FLAGS) != 0) return lc_err(LC_ERR_INVAL);
+    if (flags & LC_DIRECTORY_IN_ROOT) return create_all_in_root(dirfd, path, mode, fd);
+
+    lc_result made = create_all_relative(dirfd, path, mode);
+    if (lc_is_err(made) || fd == NULL) return made;
+    /* The fd of what path names now, found as the mkdirat calls found it. */
+    lc_sysret held = lc_kernel_open_file_at(dirfd, path, CREATE_HELD, 0);
+    if (held < 0) return create_result(made.value, (int32_t)(-held));
+    *fd = (int32_t)held;
+    return made;
 }
 
 lc_result lc_file_remove_durable(const char *path) {
@@ -925,11 +1161,24 @@ lc_result lc_file_remove_durable(const char *path) {
  * Directory Walk
  * ======================================================================== */
 
-/* How the walk opens each directory: by one name, relative to the fd of
- * the one that holds it, and never through a symlink. */
+/* How the walk opens each directory: below the start by one name, relative
+ * to the fd of the one that holds it, and never through a symlink; the
+ * start by its path, through no symlink at its end. */
 #define WALK_OPEN (O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 
-#define WALK_FLAGS LC_WALK_SAME_MOUNT
+#define WALK_FLAGS (LC_WALK_SAME_MOUNT | LC_WALK_IN_ROOT)
+
+/* The flags of a lookup in a root are one bit, so that one given to another
+ * call of the family still means "in the root" there; and that bit is none
+ * of NOT_IN_ROOT_FLAGS, every other flag a call of <lightc/io.h> takes, the
+ * file map's among them, so a call that takes no flag of the family
+ * refuses it. */
+_Static_assert(LC_FILE_READ_IN_ROOT == LC_FILE_WRITE_IN_ROOT && LC_FILE_WRITE_IN_ROOT == LC_WALK_IN_ROOT &&
+               LC_WALK_IN_ROOT == LC_DIRECTORY_IN_ROOT, "the flags of a lookup in a root are one bit");
+#define NOT_IN_ROOT_FLAGS (((FILE_READ_FLAGS | FILE_WRITE_FLAGS | WALK_FLAGS | DIRECTORY_FLAGS) & \
+                            ~LC_DIRECTORY_IN_ROOT) | LC_FILE_MAP_WILLNEED | LC_FILE_MAP_POPULATE)
+_Static_assert((NOT_IN_ROOT_FLAGS & LC_DIRECTORY_IN_ROOT) == 0,
+               "the bit of a lookup in a root means nothing else to a call of <lightc/io.h>");
 
 /* A directory the walk is in: its fd and listing, and its name, which
  * points into the listing of the level above, unchanged while the walk is
@@ -1046,7 +1295,11 @@ static bool walk_enter(walk_state *s, uint32_t depth, int32_t fd, const char *na
 static int32_t walk_tree(walk_state *s, int32_t dirfd, const char *path) {
     walk_level **levels = s->walker.levels;
 
-    lc_sysret fd = lc_kernel_open_file_at(dirfd, path, WALK_OPEN, 0);
+    /* The start: with LC_WALK_IN_ROOT in the root dirfd is, as lc_openat_in
+     * looks a path up, and else as openat does, which follows each symlink
+     * of path but the last. */
+    lc_sysret fd = (s->flags & LC_WALK_IN_ROOT) ? openat_in(dirfd, path, WALK_OPEN, 0)
+                                                : lc_kernel_open_file_at(dirfd, path, WALK_OPEN, 0);
     if (fd < 0) {
         if (walk_visit(s, LC_WALK_ERROR, (int32_t)(-fd), dirfd, -1, path, LC_DT_UNKNOWN, 0) == WALK_END)
             return s->end;

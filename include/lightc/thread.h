@@ -65,17 +65,22 @@ typedef struct {
  * to a whole number of pages. A smaller one, or one so large that the
  * mapping does not fit in a size_t, fails with LC_ERR_INVAL.
  *
- * lightc maps the stack itself, with a guard page below it, and the
- * mapping holds more beside it, none taken from stack_size: above the
- * stack, about 2.7 KiB of room for the thread's heap state, its control
- * block, which holds its TLS slots, and the block that keeps its result,
- * with no guard page between them and the stack's top; below its guard
- * page, the thread's alternate signal stack, which the thread sets with
- * sigaltstack before func runs, with a guard page of its own below it.
- * That stack is max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB, rounded up to a page,
- * and the crash handler of lc_on_crash runs on it, so it runs on an
- * overflow of the thread's stack too. As with lc_thread_create, a failed
- * create leaves *thread all zeros.
+ * lightc maps the stack itself, with a guard page above it and a guard of
+ * 64 KiB below it, or of a page where a page is larger, and the mapping
+ * holds more beside it, none taken from stack_size: above the guard page,
+ * in a page of their own, about 2.7 KiB of room for the thread's heap
+ * state, its control block, which holds its TLS slots, and the block that
+ * keeps its result, so that a write that runs up past the stack's top
+ * faults at the first byte past it instead of reaching them; below the
+ * stack's guard, the thread's alternate signal stack, which the thread
+ * sets with sigaltstack before func runs, with a guard of its own below
+ * it, as large. That stack is max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB, rounded
+ * up to a page, and the crash handler of lc_on_crash runs on it, so it
+ * runs on an overflow of the thread's stack too. A guard below a stack is
+ * 64 KiB so that a function with a large frame does not step over it:
+ * GCC's -fstack-clash-protection counts on that much on aarch64. The
+ * guards take address space, and no memory. As with lc_thread_create, a
+ * failed create leaves *thread all zeros.
  */
 [[nodiscard]] lc_result lc_thread_create_with_stack(lc_thread *thread, lc_thread_func func, void *arg,
                                  size_t stack_size);

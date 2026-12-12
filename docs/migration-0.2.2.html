@@ -1,0 +1,493 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Migrating to 0.2.2 · lightc</title><script src="https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/tern.js"></script>
+
+:::meta
+description: Moving a program from lightc 0.2.1 to 0.2.2 — static PIEs by default and what lightc.pc's Libs link now, what runs before main and what a seccomp filter in force at execve must allow there, read-only data out of the executable segment and RELRO, guard pages around a thread's stacks, four calls that take a regular file only, a /proc that must be procfs, the loader's new refusals, log lines that are valid UTF-8, calls that stay in a root, the x32 bit in a seccomp filter, stack clash probes, the calls a seccomp filter must now allow, the modules that leave in 0.3.0, the LC_HAS_ feature macros for building against both, and what was added: the coroutine context functions, lc_file_read_all_at, lc_directory_create_all_at, LC_WALK_IN_ROOT, lc_userns_set_maps_pidfd, LC_SYS_X32_BIT and the lightc skill. Every line that changed in api/ since 0.2.1 has an entry.
+:::
+
+:::use
+https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/themes/github.css
+https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/addons/code.js
+lightc-docs.js
+docs.css
+:::
+
+::site-nav
+
+# Migrating to 0.2.2 {#top}
+
+{.brief}
+From lightc 0.2.1 to 0.2.2, a release of 0.2 that, like 0.2.1, comes out before 0.2.0. Its programs are static PIEs by default, and every program's read-only data are in no executable segment, with the words that hold addresses read-only from `main` on; a program that exec gave privilege starts with fds 0, 1 and 2 open; a thread has a guard page above its stack and larger guards below; four calls that open a file by path take a regular file only; the calls that read `/proc` use only the procfs mounted there; the loader refuses more malformed files; log lines are valid UTF-8, with the C1 controls and the Unicode line separators escaped; and a substring search takes time linear in its input. It fixes 17 defects that a security review found, and adds the coroutine context functions, `lc_file_read_all_at`, `lc_directory_create_all_at`, `LC_WALK_IN_ROOT`, `lc_userns_set_maps_pidfd`, `LC_SYS_X32_BIT` and a skill for an AI agent that builds a program on lightc, each function with an `LC_HAS_` macro. No declaration of 0.2.1 changed, and the ABI tag is still `lc_abi_0_2`. The API sections cover every line that differs between the snapshots `api/v0.2.1/` and `api/v0.2.2/`, and the macros, which the snapshots leave out. The sections after them give what changed with no change to the API. `CHANGELOG.md` gives every fix.
+
+:::note
+0.2.2 follows 0.2.1, and both come out before 0.2.0, which will be 0.2.0-rc3 unchanged: a program on rc3 or 0.2.0 moves to 0.2.1 by [Migrating to 0.2.1](migration-0.2.1.html) first, then to 0.2.2 by this guide.
+:::
+
+::toc
+
+## In short {#short}
+
+1. **Run `./configure` again, then build and install lightc again.** A `build.ninja` written by 0.2.1 links static executables, compiles nothing with `-fstack-clash-protection` and installs no skill; `ninja install` now writes a `lightc.pc` whose Libs are `libs_pie` and which names the skill's directory in `skilldir`, from where a project gives the skill to an agent that builds on lightc ([The lightc skill](#skill)). See [Building and testing](#build).
+2. **Expect a static PIE from `pkg-config --libs lightc`.** Compile the program's code as PIE code, as most compilers do by default, or add `cflags_pie`; link with `libs_nopie` where a program must stay a static executable, and swap `ldscript_tiny` into `libs_nopie` for a tiny build; give a linker script of the program's own the entry `_start_pie`; subtract the load base from a crash's addresses. A plugin is built as before. See [Static PIEs by default](#pie).
+3. **Let a seccomp filter in force at `execve` allow what runs before `main`**: a static PIE's one `mprotect(PROT_READ)` of its RELRO pages, and in a program that exec gave privilege, `fcntl`, and `openat` and `fstat` for each of fds 0 to 2 that its caller closed. Where either step fails, the process ends with status 127 before `main`. See [Before main](#startup).
+4. **Write to no read-only data.** A program's read-only data are now in a segment of their own that is not executable, and its `.data.rel.ro` and GOT are read-only from `main` on, so a write to a const table of function pointers dies of SIGSEGV. See [Read-only data and RELRO](#relro).
+5. **Allow for a thread's new guards**: a guard page above each thread's stack, guards of 64 KiB below it and below its alternate signal stack, 124 KiB more address space a thread with 4 KiB pages, and six mappings a thread where there were four. See [A thread's guard pages](#thread-guards).
+6. **Open a FIFO, a device or a log behind a symlink yourself.** `lc_library_open`, `lc_log_reopen`, and `lc_file_write_all_at` and `lc_file_write_all_flags` in a plain write with `LC_FILE_WRITE_IN_ROOT`, now take a regular file only, with new errors for anything else; read a file in a tree that others can write with `lc_file_read_all_at`. See [Four calls that take a regular file only](#regular-files).
+7. **Mount procfs at `/proc` before the closes' fallback, `lc_process_start_time` or `lc_userns_set_maps` runs**, as a container runtime that works in a root before procfs is mounted on its `/proc` must see to: any other `/proc` now counts as not mounted. See [/proc must be procfs](#procfs).
+8. **Move to the calls that stay in a root, and to the pidfd**, where a tree or a pid is someone else's: `lc_directory_create_all_at` with `LC_DIRECTORY_IN_ROOT`, `lc_directory_walk` with `LC_WALK_IN_ROOT`, and `lc_userns_set_maps_pidfd`. See [Calls that stay in a root](#in-root).
+9. **Allow the new calls in a seccomp filter**: `fstatfs` for the closes, the spawn, `lc_process_start_time` and `lc_userns_set_maps`; `statx` for `lc_library_open` and `lc_log_reopen`; and `openat2` for `lc_directory_walk`. No function makes fewer calls. See [System calls](#syscalls).
+10. **Refuse x32's calls in a filter that refuses calls by number**, with a check of `LC_SYS_X32_BIT` right after the arch's. See [The x32 bit](#x32).
+11. **Build code with frames larger than a page that runs on a coroutine's stack with `-fstack-clash-protection`**, which `lightc.pc`'s Cflags do not pass. See [Stack clash probes](#stack-clash).
+12. **Expect more escapes in log lines, and a level held to its range**, in whatever reads a program's text and JSON logs. See [Log lines](#b-log).
+13. **Expect the loader to refuse more malformed plugins**, with `LC_ERR_MALFORMED_ELF`. See [The loader](#b-loader).
+14. **Count one TLS key fewer in a program that runs a lightio loop.** See [lightio's TLS key](#lightio-key).
+15. **Use lightc's coroutine context in a library that runs coroutines of its own**, and drop a declaration of `lc_coroutine_switch` of your own. See [Coroutine contexts](#coroutine-context).
+16. **Start no new use of the modules that leave in 0.3.0**: the containers of `include/lightdata/`, `sort.h`, `digest.h`, `deflate.h` and lightio. See [Modules leaving in 0.3.0](#leaving).
+17. **Rebuild with 0.2.2's headers; an object built with 0.2.1's still works.** No declaration, struct layout or inline function of 0.2.1 changed, and the ABI tag is the same. See [The ABI tag](#abi-tag).
+18. **Remove your own definitions of what lightc now defines**: the new functions and macros, and the symbols that no header declares, such as `lc_start_standard_fds` and `lc_io_open_regular`. See [Names that may clash](#clashes).
+19. **Test for an addition with its `LC_HAS_` macro** where a program must build against 0.2.1 and 0.2.2 both: `LC_HAS_COROUTINE_CONTEXT`, `LC_HAS_FILE_READ_ALL_AT`, `LC_HAS_DIRECTORY_CREATE_ALL_AT` and `LC_HAS_USERNS_SET_MAPS_PIDFD`. See [The LC_HAS_ macros](#feature-macros).
+20. **Move your own helpers to lightc's.** See [For programs with helpers of their own](#own-helpers).
+
+## Changes that may need a code change {#breaking}
+
+### No declaration of 0.2.1 changed {#unchanged}
+
+The diff of the snapshots removes no line of `decls.txt`, `symbols.txt` or `syscalls.tsv`, and no line of either layout file changes: every function, type and struct of 0.2.1 is declared and laid out as it was, every symbol of 0.2.1 is still defined, and no function makes fewer system calls. It changes 12 rows of `api/index.md`: seven in their system calls alone; `lc_directory_walk` in its purpose and its calls; and four of lightio's in the reason they are not clone-safe, two of them in their calls too. None changed in its signature, error convention or layer, and no function became clone-safe or stopped being so. [System calls](#syscalls) gives what changed, and [the rows that changed](#index-rows) the rows of 0.2.1. What follows are the places where 0.2.2 can still ask for a change: the link, a seccomp filter in force before `main`, code that writes what it should only read or past a thread's stack, the opens of a FIFO, a device or a symlink, a `/proc` that is not procfs, a filter that refuses calls by number, code built without stack clash probes, lightio's TLS key, a coroutine context of the program's own, the modules that are leaving, and names that a program defined itself.
+
+### Static PIEs by default {#pie}
+
+`configure`'s `PIE_DEFAULT` is now `yes`, so `lightc.pc`'s Libs are `libs_pie`, as [0.2.1 said they would be](migration-0.2.1.html#pie). A program linked with `pkg-config --libs lightc` was a static executable at fixed addresses, an `ET_EXEC`, in 0.2.1; it is now a static PIE, an `ET_DYN` with `DF_1_PIE` and no `PT_INTERP`, which the kernel loads at a random base, so that its code and data are at other addresses in each run. So:
+
+- **`--libs` give `libs_pie`**: `-static-pie -Wl,-e,_start_pie -nostdlib -nostartfiles -Wl,--build-id=sha1 -Wl,--gc-sections -L${libdir} -T${ldscript_pie} -llightc`, whose `-T` names `lightc-pie.ld`. The program enters at `_start_pie`, which applies its relative relocations with no system call and then makes one `mprotect` before `main` ([Before main](#startup)).
+- **The program's code must be PIE code**, as most distributions' GCC and clang make by default. With a compiler that does not, add `$(pkg-config --variable=cflags_pie lightc)`, which is `-fPIE`, to the Cflags, or the link fails on x86_64. The Cflags themselves give neither `-fPIE` nor `-fPIC`, as before.
+- **A program that must stay a static executable links with `$(pkg-config --variable=libs_nopie lightc)`** in place of `--libs`: 0.2.1's Libs, unchanged. It enters at `_start`, at fixed addresses, and makes no `mprotect`.
+- **A tiny build swaps `ldscript_tiny` into `libs_nopie`**, as [the home page](index.html#example) shows: `--libs` now name `lightc-pie.ld`, which 0.2.1's `sed` of `-T…lightc.ld` on them does not match, so it would leave it in place and link a full static PIE. For a tiny static PIE, swap `ldscript_tiny_pie` into `libs_pie` instead.
+- **A linker script of the program's own, for a static PIE,** enters at `_start_pie`, by its `ENTRY` or by `libs_pie`'s `-e _start_pie`; maps the ELF and program headers in its first `PT_LOAD`; keeps `.dynamic` as `PT_DYNAMIC`, in a `PT_LOAD`; and loads `.rela.dyn` and `.relr.dyn`, with the words they relocate writable, as `lightc-pie.ld`'s header says. A `PT_GNU_RELRO` is its own choice: `_start_pie` makes the whole pages it covers read-only, and with none makes no `mprotect`. A static PIE linked with no `-T` at all takes the linker's built-in script, which enters at `_start`, and needs `-e _start_pie` too: one that enters at `_start` runs with nothing relocated, which no check at link time can see.
+- **The address of a crash in a static PIE is relative to its load base**, which the kernel's report of the crash gives as the start of the program's mapping: subtract it before `addr2line`, as `ci/crash-report.sh` does. A static executable's addresses need no such step.
+- **A plugin is built as before**, with the Cflags, `-fPIC` and `-shared`, not with the Libs, and `lc_library_open` loads it into a static PIE as into a static executable.
+
+`./configure MODE --no-pie` builds lightc's own programs and tests as static executables, as 0.2.1 did by default; debug, release, ubsan and faultinject now link them as static PIEs, and tiny still links static executables unless given `--pie`. [Linking](contracts.html#linking) in the contracts gives each rule with its check, and [Startup](guide.html#startup) in the guide what `_start_pie` does.
+
+### Before main {#startup}
+
+What runs before `main` in 0.2.2, in this order, and in which programs:
+
+1. **A static PIE's relocation and RELRO.** A static PIE enters at `_start_pie`, which calls `lc_start_relocate` to apply the program's relative relocations, with no system call, and then, new in 0.2.2, makes the pages its `PT_GNU_RELRO` covers read-only with one `mprotect(PROT_READ)`, before anything else runs. Where that `mprotect` fails, the process ends with `exit_group(127)`, having written nothing. A static executable enters at `_start` and makes none, and neither does a static PIE whose linker script has no `PT_GNU_RELRO`.
+2. **Fds 0, 1 and 2, in a program that exec gave privilege.** `_start` now calls `lc_start_standard_fds` first, in every program, before the hooks. Where the auxiliary vector's `AT_SECURE` is 1, as exec gives a program that runs setuid, setgid or with file capabilities, it checks fds 0, 1 and 2 with `fcntl(F_GETFD)` and opens each that its caller closed with `openat`: fd 0 on `/dev/full` write-only and fds 1 and 2 on `/dev/null` read-only, with `O_NOFOLLOW` and without `O_CLOEXEC`; then `fstat` checks that each is that character device. Where an open fails or gives another fd or another file, or `fcntl` fails with an error other than `EBADF`, the process ends with `exit_group(127)` before `main`, having written nothing. With `AT_SECURE` 0, or none, it makes no system call.
+3. **The control block, in a program that links `tcb.o`**, as in 0.2.1: `lc_tcb_bootstrap_main` seeds the stack protector's canary and installs main's control block, with one `arch_prctl(ARCH_SET_FS)` on x86_64 and no system call on aarch64.
+4. **The startup data, in a program that links `memory.o`**, as in 0.2.1: `lc_runtime_init`, with no system call.
+
+So a seccomp filter that is in force at `execve`, as one that a container runtime installs before it executes a program, or that a parent installs before its child's `execve`, must allow what 0.2.1's needed, `execve` and on x86_64 `arch_prctl` for a program that links `tcb.o`, and now:
+
+| Call | Programs that make it before `main` | Its arguments | Where it fails |
+|---|---|---|---|
+| `mprotect` | every static PIE linked with `lightc-pie.ld` or `lightc-tiny-pie.ld`, as `--libs` now link | the RELRO pages, from the ELF header's to the end of the first segment's last page, and `PROT_READ` | status 127 before `main`, or killed where the filter kills |
+| `fcntl` | a program with `AT_SECURE` 1 | fds 0, 1 and 2, and `F_GETFD` | status 127 for any error but `EBADF` |
+| `openat` | a program with `AT_SECURE` 1 whose caller closed fd 0, 1 or 2 | `/dev/full` write-only for fd 0, `/dev/null` read-only for fds 1 and 2, with `O_NOFOLLOW` | status 127 |
+| `fstat` | the same, after each such open | the fd it opened | status 127 |
+
+A filter installed under `PR_SET_NO_NEW_PRIVS`, as one installed without privilege must be, makes exec ignore the set-ID bits and file capabilities, so `AT_SECURE` is 0 under it and step 2 makes no call: the fds' calls matter where a caller with privilege installs a filter and then executes a set-ID program. A static executable needs nothing for step 1. From `main` on, `api/syscalls.tsv` gives what each function makes ([System calls](#syscalls)), and nothing of the startup is in it. [Startup](guide.html#startup) and [A program with privilege its caller lacks](guide.html#privileged) in the guide give the rest, with what else such a program inherits from its caller and checks itself.
+
+### Read-only data and RELRO {#relro}
+
+0.2.2 lays out every program linked with lightc's linker scripts anew:
+
+- **A static executable has three `PT_LOAD`s, where it had two**: first one that is only readable, with the build ID, `.rodata`, `.data.rel.ro` and the GOT; then the code, readable and executable; then the data, readable and writable. In 0.2.1 `.rodata` was in the executable segment and `.data.rel.ro` in the writable `.data`. The kernel maps the first read-only, so the program makes no more system calls than before.
+- **A static PIE has four**: first a writable one, from the ELF header, with the build ID, `.data.rel.ro`, `.dynamic` and the GOT, which `PT_GNU_RELRO` covers and `_start_pie` makes read-only once it has relocated them ([Before main](#startup)); then one that is only readable, with the dynamic symbol and relocation tables and `.rodata`; then the code and the data. In 0.2.1 a static PIE had no RELRO, and its relocated words stayed writable.
+- **So a write to a const table of function pointers, or to anything else in `.data.rel.ro` or the GOT, dies of SIGSEGV from `main` on**, PIE or not, where in 0.2.1 it went through. Code that writes to such data, as through a cast that drops `const`, keeps that data in a variable that is not `const`. A write to `.rodata` faulted before and still does, and its bytes are now in no executable segment, so they cannot run as code.
+- **Each program has one more program header.** Each segment starts a max page above the last, at the same offset in it, so the file needs no padding. A tool that reads a program's segments, as one that expects the code in the first `PT_LOAD`, sees the new one. `ci/elfcheck.sh` checks the layout of every program the build links.
+
+[Startup](guide.html#startup) in the guide gives each segment and the pages the `mprotect` takes.
+
+### A thread's guard pages {#thread-guards}
+
+A thread of `lc_thread_create` and `lc_thread_create_with_stack` is laid out anew in its mapping. From its lowest address: a guard, the alternate signal stack, a guard, the stack, a guard page, and the top page, which holds the thread's heap state, its control block, with its TLS slots and on x86_64 the stack protector's canary, and the block that keeps its function and result. So:
+
+- **A write that runs up past the top of a thread's stack faults at the first byte past it**, on x86_64 and aarch64. In 0.2.1 the top page lay right above the stack's top, and such a write, past the end of an object in the thread function's own frame or in the frames just below it, changed the thread's state without a fault.
+- **The guards below the stack and below the alternate signal stack are 64 KiB**, not a page, or a page where the kernel's page is larger: aarch64's `-fstack-clash-protection` probes a large frame every 64 KiB and counts on a guard that size, and code built without the flag probes none. The stack is still at least `stack_size`, as nothing comes out of it.
+- **The guards take address space only.** The mapping is made with no access, and only the two stacks and the top page are opened, so there is no memory or commit charge, but a thread takes 124 KiB more address space with 4 KiB pages, 112 KiB more with 16 KiB pages and 64 KiB more with 64 KiB pages. A program that sizes its threads to a limit of address space, as `RLIMIT_AS` sets one, counts that.
+- **A thread's mapping now has six parts of differing access, where it had four**, so `vm.max_map_count` allows about a third fewer threads. A program that runs that many threads raises the limit or runs fewer.
+- **A create makes one more `mprotect`**, a call `lc_thread_create` and `lc_thread_create_with_stack` made already, so a seccomp filter needs nothing new.
+
+[lc_thread_create](threads.html#lc_thread_create) gives the layout with each part's size.
+
+### Four calls that take a regular file only {#regular-files}
+
+`lc_library_open`, `lc_log_reopen`, and `lc_file_write_all_at` and `lc_file_write_all_flags` in a plain write with `LC_FILE_WRITE_IN_ROOT`, open with `O_NONBLOCK` and `O_NOCTTY` and check what they opened with one `statx` of the fd before they read or write a byte, as `lc_file_map` did already. Each now refuses anything that is not a regular file, at once, with nothing read or written:
+
+| What the path names | Error |
+|---|---|
+| A directory | `LC_ERR_ISDIR` |
+| A FIFO opened to read, by `lc_library_open`, with a writer or none | `LC_ERR_NODEV` |
+| A FIFO opened to write, by `lc_log_reopen` or the write in a root, that a reader holds | `LC_ERR_NODEV` |
+| A FIFO opened to write that no reader holds, or a socket | `LC_ERR_NXIO` |
+| A device, a terminal among them | `LC_ERR_NODEV` |
+| A file under another process's lease | `LC_ERR_AGAIN`, where the open waited for the lease to break |
+| A symlink at the end of `lc_log_reopen`'s path | `LC_ERR_LOOP`, as it now opens with `O_NOFOLLOW` |
+
+In 0.2.1 `lc_library_open` waited without bound on a FIFO for a writer and read a device, `lc_log_reopen` followed a symlink and waited on a FIFO, and the write in a root waited on a FIFO no reader held and wrote to a FIFO a reader held or a device. So:
+
+- **A program whose log is a FIFO, a terminal or a file behind a symlink opens it itself** and gives the fd to `lc_log_set_output`. `/dev/stderr` and `/proc/self/fd/N` are symlinks, so `lc_log_reopen` refuses them: give the fd itself to `lc_log_set_output`. Where `lc_log_reopen` fails, the log goes on in the file it had.
+- **A program that loads a plugin from a FIFO or a device** writes it to a regular file first, and loads that.
+- **A program that writes in a root to a FIFO or a device on purpose** opens it with `lc_openat_in` and writes to the fd.
+- **`lc_file_read_all` still opens whatever its path names**, a FIFO or `/dev/zero` too, with no bound, as a program's own paths want, now with `O_NOCTTY`; so does every other plain write. For a path in a tree that others can write, as a file in a user's home or in a container's root, read with `lc_file_read_all_at(dirfd, path, flags, max_size, &data, &size)`, new in 0.2.2: it reads a regular file only, refusing anything else as the opens above do; reads to the end, whatever size `statx` gives, as `/proc` and sysfs files need; holds at most `max_size` bytes, giving `LC_ERR_FBIG` for a larger file; and with `LC_FILE_READ_NOFOLLOW` or `LC_FILE_READ_IN_ROOT` refuses a symlink at the end of the path, or looks the path up in a root. Its buffer comes from lightc's heap, as `lc_file_read_all`'s does.
+- **A session leader with no controlling terminal that reads a terminal by its path** with `lc_file_read_all` or `lc_library_open` no longer takes it as its controlling terminal, as every open of a path in lightc now has `O_NOCTTY`. A program that wants one opens the terminal itself.
+- **A seccomp filter that lists each call's system calls allows `statx` for `lc_library_open` and `lc_log_reopen`**, and `fcntl` stays allowed for `lc_log_reopen`, which now clears `O_NONBLOCK` with `F_GETFL` and `F_SETFL` once its check is done. The write in a root made `statx` in 0.2.1 already ([System calls](#syscalls)).
+
+[Writing files](contracts.html#files), [Reading files](contracts.html#reading) and [Plugins](contracts.html#plugins) in the contracts give each rule with its test, and [Logging](contracts.html#logging) the log's.
+
+### /proc must be procfs {#procfs}
+
+The closes where `close_range` is refused, as a seccomp filter refuses it (`lc_close_range`, `lc_close_all_except` and the spawn's `LC_SPAWN_CLOSE_RANGE`), `lc_process_start_time`, `lc_userns_set_maps` and the new `lc_userns_set_maps_pidfd` use only the procfs mounted at `/proc`. Each opens `/proc` with `O_PATH`, `O_DIRECTORY` and `O_NOFOLLOW`, checks with one `fstatfs` that it is procfs, then opens its file relative to that fd, so that the path resolves inside that procfs, and checks the file's fd too, before it reads or writes a byte. A `/proc` that is a plain directory, a symlink or another filesystem, as a container's root holds before procfs is mounted on it, now counts as not mounted, whatever it holds, symlinks `self`, `thread-self` or `<pid>` into a procfs mounted elsewhere among them:
+
+| Call | Where `/proc` counts as not mounted |
+|---|---|
+| `lc_close_range`, `lc_close_all_except`, the spawn's `LC_SPAWN_CLOSE_RANGE`, where `close_range` is refused | act on each fd below the soft `RLIMIT_NOFILE`, one call each |
+| `lc_process_start_time` | `LC_ERR_SRCH` |
+| `lc_userns_set_maps`, `lc_userns_set_maps_pidfd` | `LC_ERR_NOENT`, with value 0 and nothing written |
+
+So:
+
+- **A container runtime, or any program that calls these in a root of its own making, mounts procfs at `/proc` first**, or calls them where `/proc` is the host's procfs. A program that kept a plain directory or a tmpfs at `/proc` with files of its own for these calls to read gets the answers above.
+- **The closes list `/proc/thread-self/fd`**, the calling thread's own table, not `/proc/self/fd`, which matters after `LC_CLOSE_RANGE_UNSHARE` on a thread other than the first; and a close answered `EBADF` starts no new read of the listing.
+- **The opens of `lc_process_start_time` and `lc_userns_set_maps` have `O_NONBLOCK` and `O_NOCTTY`**, so a FIFO or a terminal in a file's place is refused at once.
+- **Each makes `fstatfs` now.** A seccomp filter built from 0.2.1's `api/syscalls.tsv` makes `lc_process_start_time` and `lc_userns_set_maps` fail with the filter's errno, with nothing read or written; where it refuses both `close_range` and `fstatfs`, the closes go one fd at a time up to the soft `RLIMIT_NOFILE`, as where `/proc` is not mounted. Allow `fstatfs` for them ([System calls](#syscalls)).
+
+[Clocks in milliseconds and a process's start time](contracts.html#proc), [User namespaces](contracts.html#userns) and [Kernel](contracts.html#kernel) in the contracts give the rules with their tests.
+
+### Calls that stay in a root {#in-root}
+
+Where a tree is someone else's, as a container's root filesystem, or a pid can be, as a child's that a `SIGCHLD` handler may reap, 0.2.2 has a call that holds to it. Move to each where the old call's way could lead elsewhere:
+
+- **Make directories in a root with `lc_directory_create_all_at(dirfd, path, mode, LC_DIRECTORY_IN_ROOT, &fd)`**, in place of `lc_directory_create_all` on a path joined with `lc_path_join(rootfs, dest)`, which follows every symlink of the path, out of the root too. It looks each component up in the root `dirfd` is open on, as `lc_openat_in` does, makes each missing directory with one `mkdirat` of its name relative to an fd of the directory above, and gives an fd of the last, `O_PATH`, `O_DIRECTORY` and `O_CLOEXEC`, the caller's to close: go on by that fd, as a mount by fd does, rather than by the directory's name. Without `openat2` it fails closed, with nothing made. With flags 0 it is `lc_directory_create_all` relative to `dirfd`, every symlink followed. It uses only the caller's stack, at most 4.7 KiB.
+- **Walk a tree from a start in a root with `LC_WALK_IN_ROOT`.** `lc_directory_walk` follows no symlink below its start, but the lookup of the start follows each one before its last component, as `openat` with `O_NOFOLLOW` does; with `LC_WALK_IN_ROOT` the start is looked up in the root `dirfd` is open on, as `lc_openat_in` does, and without `openat2` the walk fails closed, with one error visit of its start. A visit acts on an entry through its `parent_fd` and `name`, with the flag each `*at` call needs to follow no symlink there, which `<lightc/io.h>` lists; the path the walk gives is for display and logs.
+- **Write the maps of a child that may be reaped with `lc_userns_set_maps_pidfd(pidfd, uids, uid_count, gids, gid_count, flags)`**, in place of `lc_userns_set_maps(pid, ...)`, which writes the maps of whatever process holds that pid when it opens the files. It reads the pid from the pidfd's fdinfo through the checked `/proc`, opens that pid's directory, checks through the pidfd, with `pidfd_send_signal` and signal 0, that the process has not been reaped, and only then opens and writes the files relative to that directory. A process reaped before or during the call gives `LC_ERR_SRCH`, with value 0 and nothing written, and an fd that is no pidfd `LC_ERR_BADF`. Its maps, flags, checks and value are `lc_userns_set_maps`'s. `lc_process_spawn` with `LC_SPAWN_PIDFD` gives the pidfd, as [the guide](guide.html#proc) shows.
+- **The four flags of a lookup in a root share one bit**: `LC_FILE_READ_IN_ROOT`, `LC_FILE_WRITE_IN_ROOT`, `LC_WALK_IN_ROOT` and `LC_DIRECTORY_IN_ROOT` are all 0x10, the value `LC_FILE_WRITE_IN_ROOT` had in 0.2.1 already, so no value a program compiled changes. The bit means nothing else to any call of `<lightc/io.h>`, so one given to another call of the family still means "in the root"; `src/io.c` checks that at build time.
+
+`lc_directory_create_all` and `lc_userns_set_maps` are unchanged, and their comments, and `lc_path_join`'s, now say where they lead. [Confinement and walks](contracts.html#confinement), [User namespaces](contracts.html#userns) and [Paths](guide.html#paths) in the guide give the rules.
+
+### The x32 bit in a seccomp filter {#x32}
+
+`<lightc/syscall_table.h>` now defines `LC_SYS_X32_BIT`, 0x40000000, on both arches. On x86_64, a kernel built with x32 support also runs the calls of the x32 ABI, whose numbers have that bit set, and seccomp gives such a call the arch `AUDIT_ARCH_X86_64`, as any x86_64 call. 0.2.1's example of a filter that refuses calls by number, in the header and in the guide, said nothing of x32, so on such a kernel a filter made from it let a call it refused through as a call of x32. A filter that refuses the calls of its rows and allows the rest refuses every number with the bit set, right after the arch check and before the rows. After the load of `seccomp_data.nr`, with `<linux/filter.h>`'s macros:
+
+```c
+#if !defined(TARGET_AARCH64)
+BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, LC_SYS_X32_BIT, 0, 1),
+BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LC_ERR_NOSYS),
+#endif
+```
+
+That answers such a call as a kernel built without x32 does. A filter that allows the calls of its rows and refuses the rest needs no such check, as no `LC_SYS_X86_64_<name>` has the bit set. [The syscall layer](guide.html#syscalls) in the guide gives the whole filter.
+
+### Stack clash probes {#stack-clash}
+
+lightc is built with `-fstack-clash-protection` in every mode, and with GCC on aarch64 with `--param stack-clash-protection-guard-size=12`, so a function of lightc's whose frame is larger than a page touches it a page at a time, and faults on a stack's guard instead of stepping over it into the mapping below. `lightc.pc`'s Cflags name neither flag, so a program's own code gets its compiler's default: Ubuntu's GCC turns the probes on, and clang and many distributions' GCC do not. A program whose functions have frames larger than a page and run on a coroutine's stack, whose guard is one page, builds them with `-fstack-clash-protection`, and with GCC on aarch64 with the `--param` too. On a thread's stack, whose guards below are now 64 KiB ([A thread's guard pages](#thread-guards)), the flag alone suffices with GCC on aarch64, which then probes every 64 KiB. [Stack clash probes](guide.html#stack-clash) in the guide says when a program should use them.
+
+### lightio's TLS key {#lightio-key}
+
+lightio keeps each thread's current loop under a TLS key of its own, which the first `lio_loop_create` or `lio_loop_create_ex` of the process makes, through `lc_call_once`, where it kept it in a field of the thread's control block. So:
+
+- **A program that runs a lightio loop has `LC_TLS_MAX_KEYS` - 1 keys of its own**, 63, not 64.
+- **Where every key is taken before the first loop is made, `lio_loop_create` gives `NULL` and `lio_loop_create_ex` `LC_ERR_AGAIN`**, before either allocates or opens anything. Make the first loop before taking the last key, or take one key fewer.
+- **The key is set once as a run starts and given its old value back as the run returns**, not before each resume of a connection's coroutine.
+
+`api/index.md`'s rows of `lio_loop_create` and `lio_loop_create_ex` now add "and what its callbacks make" to their system calls, as the key is made in `lc_call_once`, and four rows of lightio name the key's once, `lio_key_once`, or `lc_tls_get`, as the reason they are not clone-safe ([the rows that changed](#index-rows)). [lightio](async.html#lightio) documents the loop.
+
+### Coroutine contexts {#coroutine-context}
+
+`<lightc/coroutine.h>` now declares, under `LC_HAS_COROUTINE_CONTEXT`, what its scheduler is built on, for a library that runs coroutines of its own, in slots and a loop of its own: `lc_coroutine_stack_map(usable, &total)`, a stack with a `PROT_NONE` guard of one page below it; `lc_coroutine_stack_unmap(base, total)`; `lc_coroutine_context_init(context, base, total, entry)`, which sets a context to enter `entry` on that stack with the FP control state of the code that sets it up; and `lc_coroutine_switch(save, restore)`, which keeps each context's own FP control state, as the scheduler's has since 0.2.1. So:
+
+- **A program that declared `lc_coroutine_switch` itself**, which 0.2.1's `liblightc.a` defined and no header declared, drops its declaration: `void lc_coroutine_switch(lc_coroutine_context *save, lc_coroutine_context *restore);` is now the header's, and a declaration that differs from it does not compile where the header is included.
+- **A program that built a context itself**, with the FP control state at its saved stack pointer, as 0.2.1 asked of it, sets it up with `lc_coroutine_context_init` instead, and maps its stack with `lc_coroutine_stack_map`. The entry takes no argument and must never return: it finds what it is to run in state of the library's own, and leaves by switching away for the last time.
+- **`lc_coroutine_context` is as it was.**
+
+A function with a frame larger than a page that runs on such a stack is built with stack clash probes ([above](#stack-clash)). [A library's own coroutines](coroutines.html#context) documents the four.
+
+### Modules leaving in 0.3.0 {#leaving}
+
+lightc keeps to what a runtime needs: what makes system calls, touches process, thread or signal state or provides what the compiler calls, what those need, and the text and number basics it uses itself. A module that only computes on the bytes it is handed, as a container, a codec, a checksum or a hash does, and a framework built on the runtime, belong in libraries of their own built on lightc. So 0.3.0 removes:
+
+- the containers of `include/lightdata/`: `array.h`, `hashmap.h`, `list.h` and `ringbuf.h`;
+- `<lightc/sort.h>`, `<lightc/digest.h>` and `<lightc/deflate.h>`;
+- and lightio, `include/lightio/`.
+
+0.2.x keeps them, changed only to fix them, so a program that uses them needs no change for 0.2.2. Start no new use of them; plan to move each use to a library of its own when the program moves to 0.3.0, or keep a copy of the code in the program. Each `LC_HAS_` macro that covers a function or type of theirs, such as `LC_HAS_SORT`, `LC_HAS_DIGEST` and `LC_HAS_INFLATE`, goes with it, so a program's own copy under `#ifndef` builds again then. The io_uring ring of `<lightc/async.h>` stays. [Modules](index.html#modules) on the home page and the guide's sections mark each module that is leaving.
+
+### Names that may clash {#clashes}
+
+0.2.2 adds names that a program built on 0.2.1 may have defined itself, and takes none away. Remove your own:
+
+- **Functions.** `lc_coroutine_stack_map`, `lc_coroutine_stack_unmap`, `lc_coroutine_context_init` and `lc_coroutine_switch` in `<lightc/coroutine.h>`; `lc_file_read_all_at` and `lc_directory_create_all_at` in `<lightc/io.h>`; and `lc_userns_set_maps_pidfd` in `<lightc/userns.h>`. A file that includes the header and declares one of these otherwise does not compile, and a program that defines a function of one of these names itself fails to link, with a multiple definition, once it also calls a function of the same object of `liblightc.a`.
+- **Macros.** `LC_FILE_READ_NOFOLLOW`, `LC_FILE_READ_IN_ROOT`, `LC_DIRECTORY_IN_ROOT` and `LC_WALK_IN_ROOT` of `<lightc/io.h>`; `LC_SYS_X32_BIT` of `<lightc/syscall_table.h>`; and `LC_HAS_COROUTINE_CONTEXT`, `LC_HAS_FILE_READ_ALL_AT`, `LC_HAS_DIRECTORY_CREATE_ALL_AT` and `LC_HAS_USERNS_SET_MAPS_PIDFD`, which `<lightc/version.h>` and every lightc header that includes it define. A program that defined a macro of one of these names itself gets a redefinition warning, or a different value. [Macros](#macros) lists them.
+- **Symbols that no header declares.** `liblightc.a` now defines `lc_io_open_regular` and `lc_io_regular`, `lc_proc_stat_start_time`, `lc_start_refuse` and `lc_start_standard_fds` ([Symbols](#symbols)). A program must not define a symbol of these names.
+
+No header was added, so there is no new include guard.
+
+## Struct layouts {#layouts}
+
+No struct changed, and none was added: `layout-x86_64.txt` and `layout-aarch64.txt` are the same in both snapshots, and no field holds anything other than it did.
+
+## The ABI tag {#abi-tag}
+
+The version is 0.2.2: `LC_VERSION_PATCH` is 2, `lc_version()` gives 202, and `lightc.pc`'s Version is 0.2.2. The ABI tag is still `lc_abi_0_2`, as it follows the major and minor version only, so an object compiled against 0.2.1's headers links with 0.2.2's `liblightc.a` and runs as 0.2.2 does: no declaration, inline function or struct of 0.2.1's headers changed, and what did change, the startup, the threads' layout, the opens, the reads of `/proc`, the loader, the log and the search, is in the library. What such an object lacks is what 0.2.2's headers add. One compiled without PIE code, by a compiler that does not make it by default, does not link into a static PIE on x86_64: link it with `libs_nopie`, or compile it again with `cflags_pie` ([Static PIEs by default](#pie)). Build everything with 0.2.2 all the same.
+
+## Behaviour changes {#behaviour}
+
+What a program can see change with no change to the API, or beyond the changed lines above, by area. `CHANGELOG.md` gives the details and the defects behind each.
+
+### Linking and startup {#b-link}
+
+- **Programs are static PIEs by default**: `lightc.pc`'s Libs are `libs_pie`, as `configure`'s `PIE_DEFAULT` is `yes`, and a program linked with `--libs` is an `ET_DYN` with `DF_1_PIE` and no `PT_INTERP`, loaded at a random base, which enters at `_start_pie` and makes one `mprotect(PROT_READ)` of its RELRO pages before `main` ([Static PIEs by default](#pie)).
+- **A program's read-only data are in no executable segment, and `.data.rel.ro` and the GOT are read-only from `main` on**: `lightc.ld` and `lightc-tiny.ld` put the build ID, `.rodata`, `.data.rel.ro` and the GOT in a `PT_LOAD` of their own that is only readable, before the code, and a static PIE's `_start_pie` makes its `PT_GNU_RELRO` pages read-only; where that `mprotect` fails, the process ends with status 127, having written nothing ([Read-only data and RELRO](#relro)).
+- **A program that exec gave privilege (`AT_SECURE` 1) starts with fds 0, 1 and 2 open.** Before anything else runs, `_start` opens each one its caller closed, fd 0 on `/dev/full` and fds 1 and 2 on `/dev/null`, so the first file such a program opens no longer becomes its standard input, output or error; where it cannot, the process ends with status 127 before `main`. With `AT_SECURE` 0 the startup makes no system call more than before ([Before main](#startup)). [A program with privilege its caller lacks](guide.html#privileged) lists what else such a program inherits from its caller and checks or resets itself: its arguments and environment, fds above 2, umask, resource limits, signal mask, ignored and pending signals, interval timers, working directory and root, and any seccomp filter.
+
+### Threads {#b-threads}
+
+- **A thread of `lc_thread_create` and `lc_thread_create_with_stack` has a guard page above its stack**, so a write that runs up past its top faults instead of changing its heap state, control block and canary, and **guards of 64 KiB below its stack and its alternate signal stack**, for 124 KiB more address space a thread with 4 KiB pages, no memory, one more `mprotect` a create, and about a third fewer threads under `vm.max_map_count` ([A thread's guard pages](#thread-guards)).
+
+### Files and paths {#b-files}
+
+- **Four calls that open a file by path take a regular file only**: `lc_library_open`, `lc_log_reopen`, and `lc_file_write_all_at` and `lc_file_write_all_flags` in a plain write in a root, each of which also gives `LC_ERR_AGAIN` for a file under another process's lease, where it waited for the lease to break; `lc_log_reopen` refuses a symlink; every open of a path in lightc has `O_NOCTTY` ([Four calls that take a regular file only](#regular-files)). Defects SEC-fs-1, SEC-fs-4, SEC-loader-3 and SEC-parsers-1 below.
+- **Directories made in a root, and a walk that starts in one**, with `lc_directory_create_all_at` and `LC_WALK_IN_ROOT`, and the comments of `lc_directory_create_all`, `lc_path_join` and the walk that now say where they lead ([Calls that stay in a root](#in-root)). Defects SEC-fs-2 and SEC-fs-3 below.
+- **`<lightc/io.h>` and the contracts say what `lc_openat_in` does with a magic link at the end of the path** opened with `O_PATH` and `O_NOFOLLOW`. Defect SEC-fs-9 below.
+
+### /proc {#b-proc}
+
+- **The closes where `close_range` is refused, `lc_process_start_time` and `lc_userns_set_maps` use only the procfs mounted at `/proc`**, and any other `/proc` counts as not mounted; the closes list `/proc/thread-self/fd` ([/proc must be procfs](#procfs)). Defects SEC-startup-1, SEC-startup-2 and SEC-fs-12 below.
+- **`lc_userns_set_maps_pidfd` writes the maps of the process a pidfd refers to and of no other** ([Calls that stay in a root](#in-root)). Defect SEC-fs-6 below.
+
+### The loader {#b-loader}
+
+- **`lc_library_open` refuses more malformed files with `LC_ERR_MALFORMED_ELF`, before it maps anything**: a `PT_LOAD` whose end, rounded up to the page, passes 2^64; `PT_LOAD`s whose span holds no page; and, with the mapping unmapped, a `PT_GNU_RELRO` any of whose pages lies outside the span. Every page range it protects is held to its own mapping.
+- **It also refuses a symbol table of which the file's bytes hold no whole symbol, a `DT_GNU_HASH` table with no bucket or whose buckets the file's bytes do not hold, and a hash table that counts no symbol**; no linker makes any of them. It counts a library's symbols once, at load, and every lookup takes at most that many steps: a lookup of a name it lacks ends with `LC_ERR_NOENT`, whatever the hash table holds.
+- **It loads a regular file only** ([above](#regular-files)).
+
+A plugin that a linker made loads as before. Defects SEC-loader-1, SEC-loader-2 and SEC-loader-3 below. [Plugins](contracts.html#plugins) in the contracts gives each bound.
+
+### Logging {#b-log}
+
+`lc_log`, `lc_log_string` and `lc_log_commit` check each UTF-8 sequence of a message by RFC 3629 as they build the line, so every line is valid UTF-8. What a reader of a program's logs now sees:
+
+| In the message | A text line | A JSON line |
+|---|---|---|
+| A byte from 0x80 up that starts no well-formed sequence: a stray continuation byte, C0, C1, F5 to FF, or the first byte of an overlong form, a surrogate, a code point past U+10FFFF or a sequence cut short | `\xNN` for that byte | `\ufffd` for that byte |
+| U+0080 to U+009F, the C1 controls, U+0085 among them | `\xNN` for each of its two bytes, so U+009B is `\xc2\x9b` | `\u0080` to `\u009f` |
+| U+2028 and U+2029, the line and paragraph separators | `\xNN` for each of its three bytes | `\u2028` and `\u2029` |
+| Any other well-formed sequence | as it is | as it is |
+
+In 0.2.1 a text line wrote them all as they were, and a JSON line copied them. Each byte is replaced on its own, so `E2 82 41` gives two replacements, then `A`. A text message with nothing to escape is still written from where it is. **A reader that searched a log for such characters as they were** searches for their escapes, and one that split lines at U+2028, U+2029 or U+0085 finds none to split.
+
+**Every call that takes a level, `lc_log_set_level` among them, holds it to `LC_LOG_DEBUG` to `LC_LOG_ERROR`**: one above `LC_LOG_ERROR` is taken as `LC_LOG_ERROR`, and one below `LC_LOG_DEBUG` as `LC_LOG_DEBUG`. So `lc_log_set_level` with a level past `LC_LOG_ERROR` now keeps ERROR lines, where it discarded every line: a program that turned its log off so gives the log an fd of its own instead, such as one on `/dev/null`, with `lc_log_set_output`. Defects SEC-parsers-2, SEC-parsers-4 and SEC-parsers-6 below. [Logging](guide.html#log) in the guide documents the escapes.
+
+### Searching text {#b-search}
+
+- **`lc_string_find_substring`, and `lc_string_contains`, which searches with it, take time linear in the haystack and the needle**, at most about 3 compares for each byte of the haystack and 8 for each byte of the needle, besides a scan for the needle's first byte, whatever bytes either holds, with the same answers as before: past a budget of work the search moves to the Two-Way algorithm. Defect SEC-parsers-3 below. [Searching text](contracts.html#search) in the contracts gives the rules.
+
+### lightio {#b-lightio}
+
+- **lightio keeps each thread's current loop under a TLS key of its own**, which the first loop of the process makes, so that it builds on lightc's public headers alone; a program that runs a loop has one key fewer of its own ([lightio's TLS key](#lightio-key)).
+
+### Defects fixed {#fixed}
+
+Seventeen defects that a security review found are fixed: one high where a device node can be in the root and medium for a FIFO, eight medium, six low, one in the docs and one hardening.
+
+| Id | Severity | What a program sees now |
+|---|---|---|
+| SEC-fs-1 | high where a device node can be in the root, medium for a FIFO | A plain write with `LC_FILE_WRITE_IN_ROOT` wrote to whatever the confined lookup found, a FIFO or a device node in the root among them. It now writes a regular file only, and refuses anything else before a byte is written. |
+| SEC-fs-4 | medium | `lc_file_read_all` reads whatever its path names, with no bound, and nothing read a file in a root; its open lacked `O_NOCTTY`, as `lc_library_open`'s did, so a session leader with no controlling terminal that read a terminal by its path took it as its controlling one. `<lightc/io.h>` now says what it opens, its open has `O_NOCTTY`, and `lc_file_read_all_at` is the read for a tree someone else can write. |
+| SEC-loader-3 | low | `lc_library_open` opened whatever its path named, a FIFO or a device too. It now loads a regular file only: anything else gives `LC_ERR_NODEV`, and a directory `LC_ERR_ISDIR`, before a byte is read. |
+| SEC-parsers-1 | medium | `lc_log_reopen` followed a symlink at the end of its path, so in a log directory that others can write the log's lines could go into another file, and a FIFO there held the reopen without bound. It now refuses a symlink, a FIFO and anything else that is not a regular file. |
+| SEC-fs-9 | docs | `<lightc/io.h>` and the contracts said `lc_openat_in` gives `LC_ERR_LOOP` for every magic link. One at the end of the path opened with `O_PATH` and `O_NOFOLLOW` opens, as `openat2(2)` has it, and gives an `O_PATH` fd of the link itself, which no root confines if it is opened again through `/proc/self/fd`. Both now say so. |
+| SEC-startup-1 | medium | Where `close_range` is refused, the closes acted on what `/proc/self/fd` listed, whatever `/proc` was, and `lc_process_start_time` read whatever `/proc/<pid>/stat` was there: under a `/proc` that is not procfs, a close could succeed with an fd of the caller's still open into the program a spawn started, or read the listing without end, and a process could be taken for another. Each now uses only the procfs mounted at `/proc`, and any other `/proc` counts as not mounted. |
+| SEC-startup-2 | low | With `LC_CLOSE_RANGE_UNSHARE` on a thread other than the first, where `close_range` is refused, the closes listed `/proc/self/fd`, the first thread's table, and could read the listing for ever. They now list `/proc/thread-self/fd`, the calling thread's own table. |
+| SEC-fs-12 | hardening | `lc_userns_set_maps` wrote to whatever `/proc/<pid>/setgroups`, `gid_map` and `uid_map` were: under a `/proc` that is not procfs it could report the maps written with none made, or write them into a user namespace other than the one meant. It now writes only files of the procfs mounted at `/proc`, and gives `LC_ERR_NOENT`, value 0, with nothing written, for any other. |
+| SEC-parsers-2 | medium | A JSON line copied the bytes of a message as they were, so a message that was not UTF-8 made a line that is not JSON text (RFC 8259, section 8.1), which a strict collector refuses. Each byte of no well-formed sequence is now `\ufffd`. |
+| SEC-parsers-4 | low | A text line wrote the bytes from 0x80 up as they were: the C1 controls, which start an escape sequence on the Linux console and on 8-bit terminals, U+0085, U+2028 and U+2029, which split the line for a reader that splits lines the Unicode way, and bytes of no valid UTF-8 sequence. Each of their bytes is now `\xNN`, and a JSON line writes the controls and separators as `\u` escapes. |
+| SEC-parsers-6 | low | A level past `LC_LOG_ERROR`, or a negative one, indexed past the level tables in `lc_log`, `lc_log_string` and `lc_log_begin` with `lc_log_commit`. Each call now takes the level within `LC_LOG_DEBUG` to `LC_LOG_ERROR`. |
+| SEC-fs-2 | medium | No call made a directory in a root: `lc_directory_create_all` follows every symlink of its path, and the docs taught `lc_path_join(rootfs, dest)`, so a symlink or `..` in a root that someone else writes led the directories made, and whatever was later done by their name, out of the root. `lc_directory_create_all_at` with `LC_DIRECTORY_IN_ROOT` makes them within the root and gives an fd of the last; `lc_directory_create_all` and `lc_path_join` now say where they lead. |
+| SEC-fs-3 | medium | `<lightc/io.h>` said `lc_directory_walk` never follows a symlink, but the lookup of its start follows each one before the last, and a path the walk gives is looked up again by whatever uses it; the advice on the `*at` calls left out those that follow a symlink by default. The header now says the walk follows no symlink below its start, and which `*at` calls follow one, and `LC_WALK_IN_ROOT` looks the start up in a root. |
+| SEC-loader-1 | medium (reported high) | `lc_library_open` did not check that the span of a file's `PT_LOAD`s, rounded up to a page, stayed below 2^64, did not hold the pages it protected to its own mapping, and passed over a `PT_GNU_RELRO` that reached past the span, against "it fails, and leaves nothing mapped". It now refuses such a `PT_LOAD`, and `PT_LOAD`s whose span holds no page, with `LC_ERR_MALFORMED_ELF` before it maps anything; holds every page range it protects to its own mapping; and refuses a `PT_GNU_RELRO` any of whose pages lies outside the span, with the mapping unmapped. |
+| SEC-loader-2 | low (reported medium) | A symbol lookup was bounded by numbers the file gives rather than by what the loader mapped, so a malformed hash table could make a lookup run very long, or `lc_library_open` not return. It now counts the symbols once, held to the symbols the file's bytes hold, and every walk takes at most that many steps: a lookup of a name it has not met ends with `LC_ERR_NOENT`. A symbol table of which the file's bytes hold no whole symbol, a `DT_GNU_HASH` table with no bucket or whose buckets the file's bytes do not hold, and a hash table that counts no symbol give `LC_ERR_MALFORMED_ELF`. |
+| SEC-fs-6 | low | `lc_userns_set_maps` names its target by a pid, so where the child the caller meant had been reaped and its pid taken by another process in a user namespace of its own, the call wrote the maps into that namespace, and lightc had no call that named the target otherwise. `lc_userns_set_maps_pidfd` names it by a pidfd and gives `LC_ERR_SRCH` for a process that is gone; `lc_userns_set_maps` is unchanged, and its comment now says what a pid does not tell. |
+| SEC-parsers-3 | medium where a client gives the needle | `lc_string_find_substring`, and `lc_string_contains`, which searches with it, compared the whole needle at each position of the haystack, so the work grew as the haystack's length times the needle's. The search now takes time linear in both, whatever bytes either holds, with the same answers as before. |
+
+## System calls {#syscalls}
+
+`api/syscalls.tsv` gives every system call each function can make, for a seccomp filter built from it. It gains 34 lines and loses none. These functions of 0.2.1 can now make calls they did not, on both arches, and a filter in front of a program that uses them must allow them:
+
+| Functions | Calls they can now make | Why |
+|---|---|---|
+| `lc_close_range`, `lc_close_all_except`, `lc_process_spawn` | `fstatfs` | Where `close_range` is refused, the closes, and a spawn's `LC_SPAWN_CLOSE_RANGE`, check that `/proc` and the listing they open there are procfs's before they read it ([/proc must be procfs](#procfs)). Where `close_range` works they make none. |
+| `lc_process_start_time`, `lc_userns_set_maps` | `fstatfs` | Each checks `/proc`, and the file it opens there, before it reads or writes a byte. |
+| `lc_library_open`, `lc_log_reopen` | `statx` | Each checks with one `statx` of the fd that it opened a regular file ([Four calls that take a regular file only](#regular-files)). `lc_log_reopen` still makes `fcntl`, now to clear `O_NONBLOCK` too. |
+| `lc_directory_walk` | `openat2` | With `LC_WALK_IN_ROOT`, the lookup of the start in the root. Without the flag it makes none. |
+
+The write in a root, `lc_file_write_all_at` and `lc_file_write_all_flags` with `LC_FILE_WRITE_IN_ROOT`, now makes `statx` of the fd it opened, which `api/syscalls.tsv` listed for both in 0.2.1 already, so a filter built from 0.2.1's file allows it. A filter that refuses `fstatfs` makes `lc_process_start_time` and `lc_userns_set_maps` fail with its errno, with nothing read or written, and the closes, where it also refuses `close_range`, act on each fd below the soft `RLIMIT_NOFILE`; one that refuses `statx` makes `lc_library_open` and `lc_log_reopen` fail with its errno before a byte is read or written; and one that refuses `openat2` makes a walk with `LC_WALK_IN_ROOT` fail closed.
+
+No function of 0.2.1 makes a call it no longer makes: `api/syscalls.tsv` loses no line, so a filter built from 0.2.1's file needs only the calls above added. The new functions make these, on both arches:
+
+| Function | Calls | Why |
+|---|---|---|
+| `lc_coroutine_stack_map` | `mmap`, `mprotect`, `munmap` | The stack's mapping, its guard, and the unmap of the mapping where the `mprotect` fails. |
+| `lc_coroutine_stack_unmap` | `munmap` | The unmap of the stack. |
+| `lc_coroutine_context_init`, `lc_coroutine_switch` | none | Each writes registers and memory only. |
+| `lc_directory_create_all_at` | `close`, `mkdirat`, `openat`, `openat2`, `statx` | The lookups, `openat2`'s in a root and `openat`'s without, each `mkdirat`, `lc_directory_create_all`'s `statx` of what is there, and the closes of the fds it held. |
+| `lc_file_read_all_at` | `close`, `exit_group`, `futex`, `madvise`, `mmap`, `munmap`, `openat`, `openat2`, `read`, `statx`, `write` | The open, `openat2`'s in a root and `openat`'s without, the `statx` of the fd, the reads and the close; the rest are the heap's, for its buffer, as `lc_file_read_all` makes them. |
+| `lc_userns_set_maps_pidfd` | `close`, `fstatfs`, `openat`, `pidfd_send_signal`, `read`, `write` | `lc_userns_set_maps`'s calls, the read of the pidfd's fdinfo, and the two checks through the pidfd. |
+
+`api/syscalls.tsv` gives what functions make, not what the startup makes before `main`, which [Before main](#startup) gives: `mprotect` in a static PIE, and `fcntl`, `openat` and `fstat` in a program that exec gave privilege.
+
+Of the 12 rows of `api/index.md` that changed, seven list the calls above and nothing else new: `lc_close_all_except`, `lc_close_range` and `lc_process_spawn` gain `fstatfs`, as do `lc_process_start_time` and `lc_userns_set_maps`, and `lc_library_open` and `lc_log_reopen` gain `statx`. `lc_directory_walk` gains `openat2`, and its purpose, "and never following a symlink", now reads "and following no symlink below path". Four of lightio's name another reason they are not clone-safe, with the same answer: `lio_loop_create`, `lio_loop_create_ex` and `lio_loop_run_threaded` take the address of `lio_key_once`, the once of lightio's TLS key, where they took that of `large_cache_lock` or `thread_generation`, and `lio_loop_run` reads the thread pointer through `lc_tls_get`, where it did in `lc_tcb_self`; and `lio_loop_create` and `lio_loop_create_ex` add "and what its callbacks make" to their calls, as the key is made in `lc_call_once` ([lightio's TLS key](#lightio-key)). [The rows that changed](#index-rows) gives the 12 rows of 0.2.1 as they were.
+
+## Added {#added}
+
+No header was added.
+
+### Functions {#functions}
+
+Each is a new line of `decls.txt`, a new row of `api/index.md`, and a new line of `symbols.txt`, but `lc_coroutine_switch`, which `liblightc.a` of 0.2.1 defined already, as its `symbols.txt`'s `T lc_coroutine_switch` gives, and which no header declared:
+
+| Functions | Header | What they do |
+|---|---|---|
+| `lc_coroutine_stack_map`, `lc_coroutine_stack_unmap` | `lightc/coroutine.h` | Map a stack for a coroutine, `usable` bytes above a `PROT_NONE` guard of one page, and give its base and, in `*total`, the size of the whole mapping; unmap it. The map gives `LC_ERR_INVAL` for a `usable` of 0, `LC_ERR_NOMEM` where it and the guard do not fit in a `size_t`, and otherwise the errno of `mmap`, or of the `mprotect` that makes the guard, with nothing left mapped. |
+| `lc_coroutine_context_init`, `lc_coroutine_switch` | `lightc/coroutine.h` | Set a context so that the first switch to it enters a function on such a stack, with the FP control state of the code that sets it up; save the calling context and enter another, each keeping its own FP control state. Neither makes a system call. |
+| `lc_file_read_all_at` | `lightc/io.h` | Read the whole of the regular file at a path relative to a directory's fd, at most `max_size` bytes, into a buffer of lightc's heap, refusing anything that is not a regular file before a byte is read; with `LC_FILE_READ_NOFOLLOW` or `LC_FILE_READ_IN_ROOT`, refuse a symlink at the end of the path, or look the path up in a root. |
+| `lc_directory_create_all_at` | `lightc/io.h` | Make the directory at a path relative to a directory's fd, with each directory above it that is missing, and give an fd of it; with `LC_DIRECTORY_IN_ROOT`, look each component up in the root that fd is open on and make each directory there, failing closed without `openat2`. |
+| `lc_userns_set_maps_pidfd` | `lightc/userns.h` | Write the uid and gid maps of the process a pidfd refers to, and deny it setgroups when flags ask, as `lc_userns_set_maps` does for a pid, but never those of another process that took its pid: `LC_ERR_SRCH` for a process that has been reaped, and `LC_ERR_BADF` for an fd that is no pidfd. |
+
+`lc_coroutine_stack_map`, `lc_file_read_all_at`, `lc_directory_create_all_at` and `lc_userns_set_maps_pidfd` are `[[nodiscard]]`. All but `lc_file_read_all_at`, which uses lightc's heap, are clone-safe. [A library's own coroutines](coroutines.html#context), [Reading files](contracts.html#reading), [Confinement and walks](contracts.html#confinement) and [User namespaces](contracts.html#userns) document them, the last three with their rules and tests.
+
+### Types {#types}
+
+None: `decls.txt` gains no type, struct or enumerator, and the layout files no line.
+
+### Macros {#macros}
+
+The snapshots leave macros out. A diff of `gcc -dM -E` of every public header of 0.2.1 and 0.2.2, each header alone, on x86_64 and with `aarch64-linux-gnu-gcc`, the compiler's own macros left out, gives 9 new macros on each arch, the same on both, and none removed or changed. One more changes at the release, the version's patch, which the release commit sets: 0.2.1's `#define LC_VERSION_PATCH 1` is `#define LC_VERSION_PATCH 2` in `<lightc/version.h>`, so `lc_version()` gives 202. No `SYS_` number was added, removed or changed on either arch.
+
+| Macros | Header | | Checked |
+|---|---|---|---|
+| `LC_FILE_READ_NOFOLLOW` | `lightc/io.h` | 0x1, `lc_file_read_all_at`'s flag that refuses a symlink at the end of the path, as `LC_FILE_WRITE_NOFOLLOW` does. | lightc's own, listed so in `tests/abi_check.c` |
+| `LC_FILE_READ_IN_ROOT` | `lightc/io.h` | 0x10, `lc_file_read_all_at`'s flag of a lookup in a root. | lightc's own, listed so in `tests/abi_check.c` |
+| `LC_DIRECTORY_IN_ROOT` | `lightc/io.h` | 0x10, `lc_directory_create_all_at`'s flag of a lookup in a root. | lightc's own, listed so in `tests/abi_check.c` |
+| `LC_WALK_IN_ROOT` | `lightc/io.h` | 0x10, `lc_directory_walk`'s flag of a lookup of its start in a root. | lightc's own, listed so in `tests/abi_check.c` |
+| `LC_SYS_X32_BIT` | `lightc/syscall_table.h` | 0x40000000, the bit that an x32 call's number has on x86_64 ([The x32 bit](#x32)). | `tests/abi_check.c` compares it with x86_64's `__X32_SYSCALL_BIT`, and checks that no `LC_SYS_X86_64_<name>` has it |
+| `LC_HAS_COROUTINE_CONTEXT`, `LC_HAS_FILE_READ_ALL_AT`, `LC_HAS_DIRECTORY_CREATE_ALL_AT`, `LC_HAS_USERNS_SET_MAPS_PIDFD` | `lightc/version.h`, and each header that includes it | 20299, the number of 0.2.2, of [The LC_HAS_ macros](#feature-macros). | lightc's own, listed so in `tests/abi_check.c` |
+
+The four flags of a lookup in a root share 0x10, as [above](#in-root).
+
+### Symbols {#symbols}
+
+`symbols.txt` gives each global symbol `liblightc.a` defines, with its `nm` kind. Besides the six functions above that are new to it, each a `T` line, it gains these, which no header declares, so a program must not define a symbol of their names ([Names that may clash](#clashes)):
+
+| Symbol | Object | What it is |
+|---|---|---|
+| `T lc_io_open_regular` | `file_map.o` | The open of a regular file by path that `lc_file_map`, `lc_file_read_all_at`, the write in a root, `lc_library_open` and `lc_log_reopen` share. |
+| `T lc_io_regular` | `file_map.o` | Its check, with one `statx` of the fd, that what was opened is a regular file. |
+| `T lc_proc_stat_start_time` | `proc.o` | The parse of a `/proc/<pid>/stat` line for field 22, which `lc_process_start_time` calls on what it read. |
+| `T lc_start_refuse` | `start.o` | The end of a process whose startup cannot go on, with `exit_group(127)`. |
+| `T lc_start_standard_fds` | `start.o` | The startup's check and open of fds 0, 1 and 2 where `AT_SECURE` is 1 ([Before main](#startup)). |
+
+It loses no line.
+
+### The lightc skill {#skill}
+
+`skills/lightc/SKILL.md` is the guide for an AI agent that builds a program on lightc, in the agent skill format, a name and a description over the guide. It says how to build with `lightc.pc`'s flags, how a function reports an error, where to find a function and what replaces each part of libc, what a program on lightc must not do, the system calls a program makes before `main`, how to build against more than one release, and the modules that are leaving. `ninja install` puts it in `share/lightc/skills/lightc/`, with this release's `api/index.md`, `api/features.txt` and `api/syscalls.tsv` in its `reference/`, and `lightc.pc` names that directory in a new variable, `skilldir`. A project gives it to its agent where that agent loads skills, by a link to `$(pkg-config --variable=skilldir lightc)` or a copy of it. `AGENTS.md` is gone from lightc: the guide for an agent that builds on lightc is the skill, and the guide for people and agents who change lightc is `CONTRIBUTING.md`.
+
+## The LC_HAS_ macros {#feature-macros}
+
+`<lightc/version.h>` defines 104 `LC_HAS_` macros in 0.2.2: 0.2.1's 100, with the values and what they cover as in 0.2.1, and four for 0.2.2, each 20299, the version as `lc_version()` gives it, 202, times 100, plus 99, as for a release. `api/features.txt` lists them, and `api/ADDED.md` gives each function's purpose. A program tests one to know that the lightc it is built with has everything the macro covers, rather than testing a version. Every lightc header that includes `<lightc/version.h>` defines them, that is all but `<lightc/assert.h>`, `<lightc/result.h>`, `<lightc/syscall_table.h>` and the `syscall_nr.h` of each arch.
+
+| Macro | Value | Functions and types | Header |
+|---|---|---|---|
+| `LC_HAS_COROUTINE_CONTEXT` | 20299 | `lc_coroutine_stack_map`, `lc_coroutine_stack_unmap`, `lc_coroutine_context_init`, `lc_coroutine_switch` | `lightc/coroutine.h` |
+| `LC_HAS_FILE_READ_ALL_AT` | 20299 | `lc_file_read_all_at` | `lightc/io.h` |
+| `LC_HAS_DIRECTORY_CREATE_ALL_AT` | 20299 | `lc_directory_create_all_at` | `lightc/io.h` |
+| `LC_HAS_USERNS_SET_MAPS_PIDFD` | 20299 | `lc_userns_set_maps_pidfd` | `lightc/userns.h` |
+
+A program that must build against 0.2.1 and 0.2.2 keeps its own copy of a call under `#ifndef LC_HAS_<NAME>`, and deletes the copy once it needs 0.2.2:
+
+```c
+#include <lightc/io.h>                   /* and with it <lightc/version.h> */
+
+#ifndef LC_HAS_FILE_READ_ALL_AT
+/* lightc 0.2.1: the program's own read of a whole regular file, with
+ * lc_file_read_all_at's arguments, flags and errors, until the program
+ * needs 0.2.2. */
+#define LC_FILE_READ_NOFOLLOW 0x1
+#define LC_FILE_READ_IN_ROOT  0x10
+lc_result app_file_read_all_at(int32_t dirfd, const char *path, int32_t flags, size_t max_size,
+                               uint8_t **out_data, size_t *out_size);
+#else
+#define app_file_read_all_at lc_file_read_all_at   /* 0.2.2 and later */
+#endif
+```
+
+- **0.2.1 defines its 100 macros and none of these four**, so a test of one of the four tells 0.2.2 from 0.2.1, and a test of one of the 100 holds in both.
+- **Test with `#ifdef`, `#ifndef` or `defined()`.** `#if LC_HAS_FILE_READ_ALL_AT` works too, but `-Wundef` warns of it under 0.2.1, where the macro is not defined.
+- **`LC_FILE_READ_NOFOLLOW` and `LC_FILE_READ_IN_ROOT` come with `lc_file_read_all_at`, and `LC_DIRECTORY_IN_ROOT` with `lc_directory_create_all_at`**, so their macros cover them too. `LC_WALK_IN_ROOT` and `LC_SYS_X32_BIT`, which add to no new function, have no `LC_HAS_` macro: test each with `#ifdef` itself.
+- **What 0.2.2 changes with no function or macro has no `LC_HAS_` macro**: the static PIE by default, the startup's `mprotect` and fds, the layout, a thread's guards, the opens of a regular file only, the checked `/proc`, the loader's refusals, the log's escapes and level, the linear search and lightio's TLS key. Where a program must tell, test the version, as `#if LC_VERSION_MAJOR * 10000 + LC_VERSION_MINOR * 100 + LC_VERSION_PATCH >= 202`, which 0.2.2 and later pass and 0.2.1 does not. For the link, ask pkg-config: `pkg-config --atleast-version=0.2.2 lightc` succeeds where `--libs` give a static PIE, and `pkg-config --variable=skilldir lightc` prints nothing for 0.2.1.
+- **The macros of 20299 are fixed from 0.2.2 on.** A later minor version that removes a function or type a macro covers removes the macro too, as 0.3.0 will for the [modules that are leaving](#leaving).
+
+[The LC_HAS_ macros](migration-0.2.1.html#feature-macros) in the guide to 0.2.1 lists 0.2.1's three, and [the one to rc3](migration-0.2.0-rc3.html#feature-macros) rc3's 97.
+
+## For programs with helpers of their own {#own-helpers}
+
+Where an addition does what a program carried itself before lightc had it, a checklist for moving to lightc's, with the test that tells whether the lightc a program is built with has it:
+
+| The program's own | lightc 0.2.2 | Test |
+|---|---|---|
+| Its own guarded stacks and context switch, or a declaration of 0.2.1's undeclared `lc_coroutine_switch`, for coroutines in slots and a loop of its own | `lc_coroutine_stack_map` and `lc_coroutine_stack_unmap`, `lc_coroutine_context_init` and `lc_coroutine_switch`, which keep each context's FP control state. | `LC_HAS_COROUTINE_CONTEXT` |
+| Its own read of a whole file that checks for a regular file, bounds the size, or opens the path in a root with `lc_openat_in` and reads it in a loop | `lc_file_read_all_at`, with `max_size`, and `LC_FILE_READ_IN_ROOT` or `LC_FILE_READ_NOFOLLOW`. | `LC_HAS_FILE_READ_ALL_AT` |
+| Its own mkdir -p in a root, a component at a time with `lc_openat_in` and `mkdirat`, or `lc_directory_create_all` on a path from `lc_path_join` | `lc_directory_create_all_at` with `LC_DIRECTORY_IN_ROOT`, and the fd it gives of the last directory. | `LC_HAS_DIRECTORY_CREATE_ALL_AT` |
+| Its own check that a walk's start, looked up by its path, lies in a root | `lc_directory_walk` with `LC_WALK_IN_ROOT`. | `#ifdef LC_WALK_IN_ROOT` |
+| Its own check that a child it maps by pid has not been reaped, as a signal through a pidfd before and after `lc_userns_set_maps`, or a block of `SIGCHLD` around it | `lc_userns_set_maps_pidfd` with the pidfd that `LC_SPAWN_PIDFD` gives. | `LC_HAS_USERNS_SET_MAPS_PIDFD` |
+| Its own x32 bit, 0x40000000 or `__X32_SYSCALL_BIT`, in a seccomp filter | `LC_SYS_X32_BIT`. | `#ifdef LC_SYS_X32_BIT` |
+| Its own check or open of fds 0, 1 and 2 at the start of `main`, in a program that runs setuid, setgid or with file capabilities | Nothing: `_start` does it before `main` where `AT_SECURE` is 1. Keeping it is harmless. | the version, 202 or more ([above](#feature-macros)) |
+| Its own escape of the C1 controls, U+2028, U+2029 or invalid UTF-8 in a message before it logs it | Nothing: the log escapes them. A message the program escaped itself holds no such byte, so it goes out as the program wrote it. | the version, 202 or more |
+| Its own hold of a level to `LC_LOG_DEBUG` to `LC_LOG_ERROR` before a call of the log | Nothing: every call that takes a level holds it there. | the version, 202 or more |
+| Its own search, in linear time, for a needle that a client gives | `lc_string_find_substring` and `lc_string_contains`, linear whatever their input. | the version, 202 or more |
+| `-fPIE` and `libs_pie` in its own build to link a static PIE | `--libs`, which give `libs_pie`; keep `cflags_pie` only for a compiler that does not make PIE code by default. | `pkg-config --atleast-version=0.2.2 lightc` |
+| A copy of lightc's guide for its agent | The skill, in `$(pkg-config --variable=skilldir lightc)`, with this release's `reference/`. | `pkg-config --variable=skilldir lightc` |
+
+A program that calls none of the new functions, links with `libs_nopie`, writes no read-only data, keeps its fds and logs on regular files, and has procfs at `/proc` sees little of all this: a read-only segment more, a thread's guards, and log lines with their escapes.
+
+## Kernel {#kernel}
+
+lightc 0.2.2 still needs Linux 5.10 or later, and every call and flag it adds a use of is in 5.10: `openat2`, from 5.6, for the lookups in a root, which fail closed without it; `pidfd_send_signal`, from 5.1, and the `Pid:` line of a pidfd's fdinfo, which gives -1 for a process that has been reaped from 5.10, for `lc_userns_set_maps_pidfd`; `fstatfs` of an `O_PATH` fd, from 3.12, for the checks of `/proc`; `/proc/thread-self`, from 3.17, for the closes' listing; and `statx`, from 4.11, for the check of a regular file. The x32 calls that `LC_SYS_X32_BIT` marks run only on an x86_64 kernel built with x32 support. A static PIE's `mprotect` and the startup's `fcntl`, `openat` and `fstat` long predate 5.10. `lc_probe_kernel` tests the same features as in 0.2.1, and its table in [Kernel](contracts.html#kernel) now names the new calls that need `openat2`.
+
+## Building and testing {#build}
+
+- **Run `./configure` again.** ninja does not regenerate `build.ninja`, and one written by 0.2.1 links lightc's programs and tests as static executables, compiles nothing with `-fstack-clash-protection`, installs no skill, and has none of the new suites and regress programs. Debug, release, ubsan and faultinject now link static PIEs, and `./configure MODE --no-pie` static executables; tiny links static executables unless given `--pie`.
+- **Run `ninja install` again.** It writes a `lightc.pc` whose Libs are `libs_pie` and which has the new variable `skilldir`, and installs the skill in `share/lightc/skills/lightc/`, with this release's `api/index.md`, `api/features.txt` and `api/syscalls.tsv` in its `reference/` as regular files. `liblightc.a` has no new object.
+- **New suites and checks.** `test_standard_fds` checks the startup's routine for fds 0 to 2 on stacks it builds, and `tests/setid_fds.sh`, which CI runs, runs `build/setid_fds` with fds 0 to 2 closed, as it is, as a setuid-root copy that sudo makes and as a setgid copy. `test_pie` checks the protection of a program's read-only words, PIE or not, and that only a PIE makes an `mprotect` before `main`; `test_coroutine` that a function with a large frame dies of SIGSEGV on a coroutine's guard; `test_log` that every line of random messages is valid UTF-8 and one line; and `test_string` the search against a plain one. `ci/elfcheck.sh` checks where each section lies and what is writable from `main` on.
+- **`ninja regress` gates 16 more programs**, one for each defect fixed above but SEC-fs-9, which was in the docs. Under qemu-user several skip, as the qemu job's `LIGHTC_TEST_ALLOW_SKIP` names them: qemu-user 8.2 has no `openat2`, and refuses a sandbox's namespace flags. `SEC-loader-2`'s one test that reserves 16 GiB runs only with `LIGHTC_TEST_LARGE_MEMORY=1` in the environment, as whether a machine can depends on its RAM and swap; CI does not set it.
+- **`ci/names-check.sh` replaces `ci/agents-check.sh`**, and checks the skill and `CONTRIBUTING.md`; `ci/consumer.sh` checks that `ninja install` puts the skill where `skilldir` says, and builds and runs the skill's first program.
+- **The hosted lane** compiles `src/file_map.c` and has a new target, `diff_substring`, which compares the search with the C library's `memmem`.
+- **CI** builds a `release --no-pie` cell of the x86_64 matrix and a `debug --no-pie` one on native aarch64, where 0.2.1 built `--pie` ones, so it builds and runs both kinds on both arches.
+- **`tests/test.h` is unchanged since 0.2.1**, so a program built on a copy of it needs no change for 0.2.2.
+
+## How this page was made {#method}
+
+`sh tools/api-snapshot.sh -o api/v0.2.2` writes the snapshot of 0.2.2, and `diff -u api/v0.2.1/FILE api/v0.2.2/FILE`, for each of the six files that both snapshots hold, gives 83 changed lines: 7 added in `decls.txt`, 11 added in `symbols.txt`, 34 added in `syscalls.tsv`, none in `layout-x86_64.txt` or `layout-aarch64.txt`, and in `index.md` 12 rows removed and 19 added, the same 12 as they are now and 7 new. So the only lines removed are those 12 rows, each on this page word for word, in [the rows that changed](#index-rows); and each added line is on it by name: the declaration and the function of each new row in [Functions](#functions), the symbol in [Symbols](#symbols), and each new line of `syscalls.tsv` as the function and its call on one line, in [System calls](#syscalls). A script checked it, and a `-dM` diff of every public header of both releases, each header alone, on both arches, gave the macros; each new macro is on this page by name, and the changed one word for word. `api/features.txt` and `api/ADDED.md`, which no snapshot holds, gain the lines of the four `LC_HAS_` macros and the section of 0.2.2, whose names are those of [the functions](#functions) and [the LC_HAS_ macros](#feature-macros), and `api/ADDED.md`'s row of `lc_directory_walk` gives its new purpose. Each has an entry above: [the names](#clashes), [the layouts](#layouts), [the system calls](#syscalls), [the functions](#functions), [the types](#types), [the macros](#macros), [the symbols](#symbols) and [the LC_HAS_ macros](#feature-macros). What a program must do for each entry of `CHANGELOG.md` is in [In short](#short), and each entry of its Behaviour changes and Fixed sections is in [Behaviour changes](#behaviour).
+
+## The rows of api/index.md that changed {#index-rows}
+
+These are the 12 rows of `api/index.md` of 0.2.1 that 0.2.2 changed, as they were. `api/index.md` gives the rows of 0.2.2, and [System calls](#syscalls) what changed in them.
+
+| Function | Header | Signature | Purpose | Errors | Layer | Syscalls | Clone-safe |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `lc_directory_walk` | `lightc/io.h` | `[[nodiscard]] lc_result lc_directory_walk(int32_t dirfd, const char *path, int32_t flags, lc_directory_walk_fn visit, void *arg);` | Walk the tree at path, relative to dirfd, calling visit(entry, arg) for the directory and each entry below it, depth first, and never following a symlink. | `.error` | module | close exit_group futex getdents64 madvise mmap munmap openat statx write, and what its callbacks make | no: takes the address of large_cache_lock, through lc_heap_free |
+| `lc_library_open` | `lightc/library.h` | `[[nodiscard]] lc_result_ptr lc_library_open(const char *path);` | Load a shared library (.so file). | `.error` | module | close exit_group futex lseek madvise mmap mprotect munmap openat read write, and what its callbacks make | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lc_log_reopen` | `lightc/log.h` | `[[nodiscard]] lc_result lc_log_reopen(const char *path);` | Reopen the log at path: open the file and put it in place of the one the log fd refers to, as a daemon does once logrotate has renamed its log. | `.error` | module | close dup3 fcntl openat | yes |
+| `lc_close_all_except` | `lightc/process.h` | `[[nodiscard]] lc_result lc_close_all_except(const int32_t *keep, size_t count, uint32_t flags);` | Close every open fd but the count fds that keep lists, or with LC_CLOSE_RANGE_CLOEXEC in flags mark each of those close-on-exec, leaving the listed ones as they were. | `.error` | module | close close_range fcntl getdents64 lseek openat prlimit64 unshare | yes |
+| `lc_close_range` | `lightc/process.h` | `[[nodiscard]] lc_result lc_close_range(uint32_t first, uint32_t last, uint32_t flags);` | Close every open fd from first to last, both included, or with LC_CLOSE_RANGE_CLOEXEC in flags mark each one close-on-exec. | `.error` | module | close close_range fcntl getdents64 lseek openat prlimit64 unshare | yes |
+| `lc_process_spawn` | `lightc/process.h` | `[[nodiscard]] lc_result lc_process_spawn(const lc_spawn_options *options, const lc_spawn_action *actions, size_t count, lc_spawn_result *result);` | Start the program that options names in a new child process, after the count actions of actions, and write what it made to *result, unless result is NULL. | `.error` | module | chdir clone close close_range dup3 execve exit_group fchdir fcntl getdents64 lseek mmap mprotect munmap openat pipe2 ppoll prlimit64 read rt_sigaction rt_sigprocmask setsid unshare waitid write, and what its callbacks make | yes, if its callbacks are |
+| `lc_process_start_time` | `lightc/process.h` | `[[nodiscard]] lc_result lc_process_start_time(int32_t pid);` | Read when the process pid started: field 22 of /proc/<pid>/stat, in clock ticks since boot. | `.error` | module | close openat read | yes |
+| `lc_userns_set_maps` | `lightc/userns.h` | `[[nodiscard]] lc_result lc_userns_set_maps(int32_t pid, const lc_id_range *uids, size_t uid_count, const lc_id_range *gids, size_t gid_count, int32_t flags);` | Write the uid and gid maps of a process in a new user namespace, and deny it setgroups when flags ask, each map in one write. | `.error` | module | close openat write | yes |
+| `lio_loop_create` | `lightio/lightio.h` | `lio_loop *lio_loop_create(void);` | Create an event loop with its own io_uring ring, and an eventfd by which lio_loop_stop wakes it. | — | module | close eventfd2 exit_group futex getpid io_uring_setup madvise mmap munmap write | no: takes the address of large_cache_lock, through lio_loop_create_ex |
+| `lio_loop_create_ex` | `lightio/lightio.h` | `[[nodiscard]] lc_result_ptr lio_loop_create_ex(void);` | Create an event loop as lio_loop_create does, and say why one cannot be made, where lio_loop_create returns NULL. | `.error` | module | close eventfd2 exit_group futex getpid io_uring_setup madvise mmap munmap write | no: takes the address of large_cache_lock, through lc_heap_allocate |
+| `lio_loop_run` | `lightio/lightio.h` | `void lio_loop_run(lio_loop *loop);` | Run the loop until lio_loop_stop, or until io_uring fails with an error it cannot wait out, such as EBADF; lio_loop_error then gives the errno. | — | module | close io_uring_enter mmap mprotect munmap write, and what its callbacks make | no: reads the thread pointer, in lc_tcb_self |
+| `lio_loop_run_threaded` | `lightio/lightio.h` | `[[nodiscard]] lc_result lio_loop_run_threaded(lio_loop *loop, uint32_t thread_count);` | Run the loop's listener on thread_count worker threads until lio_loop_stop, and return how many started. | `.error` | module | clock_gettime clone close eventfd2 exit exit_group futex getpid io_uring_enter io_uring_setup madvise mmap mprotect munmap read rt_sigprocmask shutdown sigaltstack write, and what its callbacks make | no: takes the address of thread_generation, through lc_thread_create |
+
+{.source}
+`CHANGELOG.md` gives every change and fix of 0.2.2. [Migrating to 0.2.1](migration-0.2.1.html) gives the changes from 0.2.0-rc3, or from 0.2.0, [Migrating to 0.2.0-rc3](migration-0.2.0-rc3.html) those from 0.2.0-rc2, [Migrating to 0.2.0-rc2](migration-0.2.0-rc2.html) those from 0.2.0-rc1, and [Migrating to 0.2.0-rc1](migration-0.2.0-rc1.html) those from 0.1.1. [Contracts](contracts.html) gives what a program can count on.

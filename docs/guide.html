@@ -78,16 +78,21 @@ Allocating functions are `[[nodiscard]]`: the compiler warns if the result is dr
 The kernel loads the static ELF and enters `_start` (hand-written assembly, `arch/<arch>/start.S`) with `argc`, `argv`, `envp` and the auxiliary vector on the stack. Before `main`, `_start`:
 
 1. clears the frame pointer for a clean backtrace base;
-2. if the program reads the thread pointer, as one that allocates, starts a thread or uses a TLS key does, or has code built with the [stack protector](#stack-protector), and so links `tcb.o`, calls `lc_tcb_bootstrap_main`, which seeds the stack protector's canary from `AT_RANDOM` and points the thread pointer at main's [control block](threads.html#detail), a static one, with an `arch_prctl` on x86_64 and none on aarch64;
-3. if the program reads the startup data or the page size, and so links `memory.o`, calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
-4. reads `argc`, `argv`, `envp` and calls `main(argc, argv, envp)`;
-5. passes `main`'s return value to `lc_exit`, which runs the [exit handlers](#exit) and then the `exit_group` syscall; a program that never calls `lc_atexit` or `lc_exit` goes straight to `exit_group`.
+2. if exec gave the program privilege, by setuid, setgid or file capabilities, as `AT_SECURE` says, makes sure fds 0, 1 and 2 are open, opening each that is closed on `/dev/full` or `/dev/null`, and ends the process with status 127 where it cannot ([below](#privileged)); in any other program it makes no system call;
+3. if the program reads the thread pointer, as one that allocates, starts a thread or uses a TLS key does, or has code built with the [stack protector](#stack-protector), and so links `tcb.o`, calls `lc_tcb_bootstrap_main`, which seeds the stack protector's canary from `AT_RANDOM` and points the thread pointer at main's [control block](threads.html#detail), a static one, with an `arch_prctl` on x86_64 and none on aarch64;
+4. if the program reads the startup data or the page size, and so links `memory.o`, calls `lc_runtime_init(stack_top)`, which keeps pointers to `argc`, `argv`, `envp` and the auxiliary vector, for [the startup data functions](#startup-data), and records the kernel's real page size from `AT_PAGESZ`;
+5. reads `argc`, `argv`, `envp` and calls `main(argc, argv, envp)`;
+6. passes `main`'s return value to `lc_exit`, which runs the [exit handlers](#exit) and then the `exit_group` syscall; a program that never calls `lc_atexit` or `lc_exit` goes straight to `exit_group`.
 
-`_start` reaches the two calls of steps 2 and 3 through weak references, which take no object out of `liblightc.a`: a program that needs neither, such as one that only writes and has no code built with the stack protector, links neither object and makes no system call before `main`. What each call sets up is read only by functions of its own object, or of an object that refers to it, as each object that reads the thread pointer refers to `tcb.o`, and each with code built with the stack protector calls its `__stack_chk_fail`, so a program that needs it always links it, unless it defines `__stack_chk_fail` itself, which it should not ([below](#stack-protector)).
+`_start` reaches the two calls of steps 3 and 4 through weak references, which take no object out of `liblightc.a`: a program that needs neither, such as one that only writes and has no code built with the stack protector, links neither object and makes no system call before `main` but a static PIE's `mprotect`, below, unless exec gave it privilege (step 2). What each call sets up is read only by functions of its own object, or of an object that refers to it, as each object that reads the thread pointer refers to `tcb.o`, and each with code built with the stack protector calls its `__stack_chk_fail`, so a program that needs it always links it, unless it defines `__stack_chk_fail` itself, which it should not ([below](#stack-protector)).
 
-A static PIE (`./configure MODE --pie`, or `lightc.pc`'s `libs_pie`) enters at `_start_pie` (`arch/<arch>/start_pie.S`) instead. The kernel loaded it at a random base with nothing relocated, so `_start_pie` first calls `lc_start_relocate` (`src/reloc.c`), which applies the program's relative relocations (`DT_RELA` and `DT_RELR`), the GOT entries of the hooks above among them, from addresses it computes PC relative, with no system call, and then goes on as `_start`, at step 1. Only a static PIE links either: a program that is not a PIE enters at `_start`, which names neither, so its `_start` is the same with or without PIEs.
+A static PIE, as every mode but tiny links from 0.2.2 and as `lightc.pc`'s Libs, `libs_pie`, link, enters at `_start_pie` (`arch/<arch>/start_pie.S`) instead. The kernel loaded it at a random base with nothing relocated, so `_start_pie` first calls `lc_start_relocate` (`src/reloc.c`), which applies the program's relative relocations (`DT_RELA` and `DT_RELR`), the GOT entries of the hooks above among them, from addresses it computes PC relative, with no system call, and returns the pages of its `PT_GNU_RELRO`. `_start_pie` makes those read-only with one `mprotect(PROT_READ)`, its one system call, and then goes on as `_start`, at step 1, before the control block, the canary and `main`. Where the `mprotect` fails, the process ends with status 127, having written nothing, as step 2 ends it. Only a static PIE links either: a static executable, as tiny mode, `./configure MODE --no-pie` and `libs_nopie` link, enters at `_start`, which names neither, so its `_start` is the same with or without PIEs, and it makes no `mprotect`.
 
-There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load, with `LC_ERR_UNSUPPORTED`, as does one linked with its own `liblightc.a`). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld`, `lightc-tiny.ld`, `lightc-pie.ld` or `lightc-tiny-pie.ld`; the pkg-config flags pass `lightc.ld`, and `libs_pie` `lightc-pie.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
+The words that hold addresses and are only read, a const table of function pointers in `.data.rel.ro`, the GOT and a PIE's dynamic section, are read-only from `main` on, so a write to one, as a bug may let the program's input make, dies by `SIGSEGV` rather than redirect a call; and the read-only data are in no executable segment, so their bytes cannot run as code. The linker scripts lay a static executable out in three `PT_LOAD`s: one only readable, with the build ID, `.rodata`, `.data.rel.ro` and the GOT, which the kernel maps read-only; then the code, readable and executable; then the data, readable and writable. A static PIE has four: first a writable one, from the ELF header, with the build ID, `.data.rel.ro`, `.dynamic` and the GOT, which its relocation writes and which `PT_GNU_RELRO` covers, read-only from the `mprotect` on; then one only readable, with the dynamic symbol and relocation tables and `.rodata`; then the code and the data. The pages the `mprotect` takes run from the ELF header's to the end of the first segment's last page, on the kernel's page size, 4, 16 or 64 KiB, as `AT_PAGESZ` gives it. Each segment starts a max page (64 KiB on aarch64, 4 KiB on x86_64) above the last, at the same offset in it, so no two share a page of any of those sizes and the file needs no padding. `sh ci/elfcheck.sh` checks the layout of every program the build links.
+
+So a seccomp filter that is in force at `execve`, as a container runtime's, must allow a static PIE that `mprotect`, with `PROT_READ`, as well as what steps 2 to 4 make: one that refuses it ends the program with status 127 before `main`, and one that kills the process at it kills the program there. A static executable needs nothing for it.
+
+There is no C runtime, so nothing runs the program's own constructors or destructors and there is no static TLS (a library loaded with `lc_library_open` does get its `DT_INIT` and `.init_array` run, and `lc_library_close` runs its `.fini_array` and `DT_FINI`, but one with thread-local storage fails to load, with `LC_ERR_UNSUPPORTED`, as does one linked with its own `liblightc.a`). A program that uses `thread_local`, or defines a function with `__attribute__((constructor))` or `__attribute__((destructor))`, fails to link with a `lightc:` message from the linker script (`lightc.ld`, `lightc-tiny.ld`, `lightc-pie.ld` or `lightc-tiny-pie.ld`; the pkg-config `--libs` flags, `libs_pie`, pass `lightc-pie.ld`, and `libs_nopie` `lightc.ld`). Keep per-thread data in the [`lc_tls_*` keys](threads.html#tls) and call setup code from `main`. `main`'s signature is `int main(int argc, char **argv, char **envp)` because there is no global `environ`.
 
 ### Startup data {#startup-data}
 
@@ -115,6 +120,27 @@ Find the environment variable named by the `length` bytes at `name`. `.value` po
 ```
 Find the auxiliary vector's entry of type `type`, an `LC_AT_*` constant of `memory.h` (`LC_AT_PAGESZ`, `LC_AT_HWCAP`, `LC_AT_HWCAP2`, `LC_AT_RANDOM`, `LC_AT_SECURE`, `LC_AT_SYSINFO_EHDR`, `LC_AT_MINSIGSTKSZ`, `LC_AT_EXECFN` and the others Linux gives on x86_64 and aarch64) or any other number. `.value` is an `int64_t` that holds the entry's 64 bits, a number or an address: cast it to `uint64_t`, or to a pointer through `uintptr_t`, to read it, as both conversions give the bits back unchanged. A type the vector has twice gives its first entry. A type it lacks, and `LC_AT_NULL`, which only ends it, give `LC_ERR_NOENT`; which entries a kernel gives depends on its version, as `AT_MINSIGSTKSZ` comes on x86_64 only from Linux 5.14.
 :::
+
+### A program with privilege its caller lacks {#privileged}
+
+A program that runs setuid or setgid, or with file capabilities, can do what its caller cannot, but starts with what its caller chose: exec keeps most of a process's state, and the caller sets that up before it execs the program. The kernel gives such a program `AT_SECURE` 1, which `lc_auxv_get(LC_AT_SECURE)` reads, and any other 0. Under `PR_SET_NO_NEW_PRIVS`, which a caller without privilege must set before it installs a seccomp filter, exec ignores the set-ID bits and file capabilities: the program then runs with its caller's privilege, and `AT_SECURE` is 0. At such an exec the kernel itself clears the parent-death signal and makes the process not dumpable, unless `fs.suid_dumpable` says otherwise, and leaves the rest as the caller had it.
+
+lightc makes sure of fds 0, 1 and 2. Where `AT_SECURE` is 1, step 2 of `_start`, which runs before the hooks and so in every program, checks each of them with `fcntl(F_GETFD)` and opens each that is closed: fd 0 on `/dev/full` write-only, so that a read of it fails, and fds 1 and 2 on `/dev/null` read-only, so that a write to them fails, each with `O_NOFOLLOW` and without `O_CLOEXEC`, so that a program it executes has them too. `fstat` then checks that each is the character device it names, 1:7 or 1:3. An fd that is open stays as it is. So `main` starts with all three open, no file the program opens becomes one of them, and what it writes to fd 1 or 2, as `lc_panic`, a failed stack check and a log do, goes nowhere it did not mean. Where it cannot be done, as when an open fails or gives a file that is not that device, or `fcntl` fails with an error other than `EBADF`, the program does not run: the process ends with status 127 before `main`, having written nothing. `tests/test_standard_fds.c` checks each case, and `tests/setid_fds.sh` runs a setuid and a setgid copy of a program with the three closed, as CI does.
+
+The rest is the caller's. A program with privilege checks or resets each of these that it relies on, before it relies on it:
+
+| What it inherits | What to do |
+|---|---|
+| Its arguments and environment | `argv[0]` and every argument are the caller's choice, and so is each variable `lc_env_get` finds: `PATH`, `HOME`, `TMPDIR` and the like may name anything. Act on none it has not checked, and give a program it executes an environment of its own making. |
+| Fds above 2 | Any the caller left open without close-on-exec. `lc_close_range(3, ~0u, 0)` closes them, and `lc_close_all_except` every fd but a list. |
+| The umask | `lc_kernel_umask` sets the one the program wants, or the program gives each file it creates its mode with a `fchmod`. |
+| Resource limits | A low `RLIMIT_NOFILE` makes opens fail, `RLIMIT_FSIZE` stops a write part way, with `SIGXFSZ`, and `RLIMIT_CORE` decides on a core file. The `prlimit64` system call, as `lc_syscall4(SYS_prlimit64, 0, resource, 0, old)`, reads each, and the program raises a soft limit it needs to its hard one, or stops. |
+| The signal mask | A signal the caller blocked stays blocked. `lc_kernel_set_signal_mask(LC_SIG_SETMASK, &mask, NULL)` sets the program's own. |
+| Ignored signals | Exec resets a handled signal to its default action but keeps one that is ignored: with `SIGCHLD` ignored the kernel reaps children itself, so a wait for one fails with `ECHILD`, and an ignored `SIGTERM` or `SIGHUP` never arrives. `lc_signal_reset` restores the default of each the program relies on. |
+| Pending signals | A signal sent before the exec stays pending, and is delivered once it is unblocked: set each signal's action before unblocking it. |
+| Interval timers | Exec keeps `ITIMER_REAL`, `ITIMER_VIRTUAL` and `ITIMER_PROF`, so a `SIGALRM`, `SIGVTALRM` or `SIGPROF` can arrive at any time. `lc_syscall3(SYS_setitimer, which, zero, 0)`, with a setting of all zeros, stops each. |
+| The working directory and the root | A relative path resolves in the caller's directory: `lc_kernel_chdir` to one of the program's own, or use absolute paths. A caller with `CAP_SYS_CHROOT` can give it a root of its own, which the program cannot leave; it trusts a file for what it is, its owner and mode, not for its name. |
+| A seccomp filter | A caller with `CAP_SYS_ADMIN` can install one, which stays, that fails the calls it chooses with the errors it chooses. `lc_kernel_prctl(PR_GET_SECCOMP, 0, 0, 0, 0)` gives 2 under a filter. With or without one, the program checks each result and stops on an error it did not expect, rather than going on as if the call had worked. |
 
 ### Exit {#exit}
 
@@ -178,7 +204,7 @@ Run the exit handlers, then end the process by `signo`, as its default action do
 
 A crash is a signal whose default action ends the process with a core: SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP and SIGSYS. `lc_on_crash` of `signal.h` installs a handler for all seven, which runs once, on the thread that crashed, and the process then ends by the signal as if no handler had been installed: its parent's wait gives `WIFSIGNALED` with it, a shell gives `128 + signo`, and a core is dumped where cores are on. The handler logs, flushes what it can, or writes a report; it cannot make the process go on.
 
-The handler runs on the thread's alternate signal stack, so a stack overflow, which leaves no room on the stack that overflowed, runs it too. Each thread of `lc_thread_create` has one in its stack's mapping, below the stack's guard page with a guard page of its own, and `lc_on_crash` maps one for the calling thread when it has none, as main has none until then: call it from `main`. Each is `max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB`, rounded up to a page: the frame the kernel pushes, as large as this machine's register state makes one, and room for the handler. A coroutine runs on the alternate stack of the thread that runs it, so its overflow into the guard below its stack runs the handler there. A thread made by `lc_kernel_clone` with `CLONE_VM`, or by a raw `clone`, starts with none: there the handler runs on the crashing stack, and not on its overflow, unless the thread calls `lc_on_crash` itself or sets one with `lc_kernel_set_signal_stack`.
+The handler runs on the thread's alternate signal stack, so a stack overflow, which leaves no room on the stack that overflowed, runs it too. Each thread of `lc_thread_create` has one in its stack's mapping, below the stack's lower guard with a guard of its own, each 64 KiB or a page where a page is larger, and `lc_on_crash` maps one for the calling thread when it has none, as main has none until then: call it from `main`. Each is `max(AT_MINSIGSTKSZ, 8 KiB) + 32 KiB`, rounded up to a page: the frame the kernel pushes, as large as this machine's register state makes one, and room for the handler. A coroutine runs on the alternate stack of the thread that runs it, so its overflow into the guard below its stack runs the handler there. A thread made by `lc_kernel_clone` with `CLONE_VM`, or by a raw `clone`, starts with none: there the handler runs on the crashing stack, and not on its overflow, unless the thread calls `lc_on_crash` itself or sets one with `lc_kernel_set_signal_stack`.
 
 `lc_assert` and `lc_panic` of `assert.h` print where they are and end the process by SIGABRT through the same handler, so a failed assertion ends as any crash does, with status 134 and a core.
 
@@ -208,11 +234,19 @@ void lc_panic_at(const char *file, int line, const char *message) __attribute__(
 
 lightc is built with `-fstack-protector-strong` in every mode, and `lightc.pc`'s Cflags name no stack protector flag, so a program gets its compiler's default, `-fstack-protector-strong` with most distributions' GCC, or the flag it gives. A function so built that has an array, or a local whose address it takes, puts a copy of a canary in its frame, between those and its return address, as it starts, and compares it with the canary as it returns: an overrun of the array that reached the return address changed the copy, and the function calls `__stack_chk_fail` instead of returning. GCC and clang read the canary at `%fs:0x28` on x86_64, a word of the thread's [control block](threads.html#detail), and from the global `__stack_chk_guard` on aarch64.
 
-`tcb.o` defines `__stack_chk_fail`, and on aarch64 `__stack_chk_guard`, so a program with code built with the stack protector, its own or the library's, links it (unless it defines `__stack_chk_fail` itself: below) and the hook of `_start`'s step 2, which seeds the canary before anything so built runs: the first 8 of the 16 random bytes that `AT_RANDOM` names, which the kernel draws for each exec, with the lowest byte, the first in memory, made 0, so that a string read past the end of an array stops there and a string copy cannot write the canary and go on. Every thread of the process has that canary: a thread of `lc_thread_create`, and a child of `lc_kernel_clone` with a control block of its own, get the creator's in their block, and a fork's child keeps its copy. The object counts, not the function: a program links `tcb.o` when it links an object of the library with a function built with the stack protector, as `process.o`'s `lc_kernel_clone` is, though it calls only another of that object's. One that links no such object, and has no such code of its own, links no `tcb.o` for it.
+`tcb.o` defines `__stack_chk_fail`, and on aarch64 `__stack_chk_guard`, so a program with code built with the stack protector, its own or the library's, links it (unless it defines `__stack_chk_fail` itself: below) and the hook of `_start`'s step 3, which seeds the canary before anything so built runs: the first 8 of the 16 random bytes that `AT_RANDOM` names, which the kernel draws for each exec, with the lowest byte, the first in memory, made 0, so that a string read past the end of an array stops there and a string copy cannot write the canary and go on. Every thread of the process has that canary: a thread of `lc_thread_create`, and a child of `lc_kernel_clone` with a control block of its own, get the creator's in their block, and a fork's child keeps its copy. The object counts, not the function: a program links `tcb.o` when it links an object of the library with a function built with the stack protector, as `process.o`'s `lc_kernel_clone` is, though it calls only another of that object's. One that links no such object, and has no such code of its own, links no `tcb.o` for it.
 
 `__stack_chk_fail` writes one line, `lightc: __stack_chk_fail: the stack protector found a smashed stack`, to fd 2, and ends the process by SIGABRT as `abort` does: it gives SIGABRT its default action, unblocks it and sends it to its own thread, so the parent's wait gives `WIFSIGNALED` with SIGABRT, a shell 134, and a core is dumped where cores are on; where even that is spared, as by the init of a pid namespace, it ends the process with `exit_group(134)`. It runs no handler, neither one of SIGABRT nor the [crash handler](#crashes): the frame that changed may hold an attacker's bytes, and a handler is the program's code, which would then run in a process whose state an attacker may steer. It needs no heap, no lock and no thread pointer, so it works in any thread, in a signal handler and in the child of a raw clone. It is weak, and so is `__stack_chk_guard`, so a program that defines its own, as one built with the stack protector had to before 0.2.1, links, and calls its own. It should delete it instead. One it keeps satisfies every reference to `__stack_chk_fail`, the program's and the library's, so the program links `tcb.o` only for another of its symbols, as one that allocates, starts a thread or uses a TLS key does; where it links none, `_start` runs no hook, and on x86_64 the thread pointer stays 0, so the first function built with the stack protector, the program's or the library's, faults as it reads `%fs:0x28`, with SIGSEGV; on aarch64 a `__stack_chk_guard` of the program's own is then never seeded. To keep one, link with `-Wl,-u,lc_tcb_bootstrap_main`, which links `tcb.o` and its hook.
 
 A plugin built with the stack protector imports `__stack_chk_fail`, and on aarch64 `__stack_chk_guard`, and `lc_library_open` gives it the program's own, so its functions check their frames with the program's canary and end the process as the program's do ([Contracts](contracts.html#plugins)).
+
+### Stack clash probes {#stack-clash}
+
+lightc is also built with `-fstack-clash-protection` in every mode, and with GCC on aarch64 with `--param stack-clash-protection-guard-size=12`. A function so built whose frame is larger than a page touches the frame a page at a time as it makes it. Its stack pointer then cannot step over the guard below a stack into the mapping under it: its first touch past the stack's end faults on the guard, with SIGSEGV. Without the probes, a function with a large array, called when its stack is nearly full, moves its stack pointer past the guard in one step, and its writes land in whatever is mapped below.
+
+By default GCC on aarch64 probes only every 64 KiB, as it assumes a guard that large. A thread's stack has one, but a coroutine's stack has a guard of one page, `lc_coroutine_stack_map`'s, so lightc's code probes every 4 KiB. Clang probes every 4 KiB on both arches.
+
+As with the stack protector, `lightc.pc`'s Cflags name no such flag, so a program's own code gets its compiler's default. Ubuntu's GCC turns the probes on; clang and many distributions' GCC do not. A program whose functions have frames larger than a page and run on a coroutine's stack should be built with `-fstack-clash-protection`, and with GCC on aarch64 with the `--param` too.
 
 ## The syscall layer {#syscalls}
 
@@ -336,6 +370,17 @@ static const struct { int32_t nr; uint16_t err; } deny[] = { DENY(ROW) };
 DENY(ON_TARGET)
 ```
 
+On x86_64, a kernel built with x32 support also runs the calls of the x32 ABI, whose numbers have `LC_SYS_X32_BIT` (bit 30) set, and seccomp gives such a call the arch `AUDIT_ARCH_X86_64`, as any x86_64 call. So a filter that refuses the calls of its rows and allows the rest, as one made from `deny[]` does, also refuses every number with that bit set, after the arch check and before the rows, or a call it refuses can get through as a call of x32. After the load of `seccomp_data.nr`, with `<linux/filter.h>`'s macros:
+
+```c
+#if !defined(TARGET_AARCH64)
+BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, LC_SYS_X32_BIT, 0, 1),
+BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LC_ERR_NOSYS),
+#endif
+```
+
+That answers such a call as a kernel built without x32 does. A filter that allows the calls of its rows and refuses the rest needs no such check: no `LC_SYS_X86_64_<name>` has the bit set, which `tests/abi_check.c` checks.
+
 The calls that each function of lightc makes, which a filter must allow for it, are in `api/syscalls.tsv`.
 
 :::member{#lc_runtime_page_size}
@@ -382,7 +427,7 @@ lc_result r = lc_path_join(host, sizeof host, rootfs, "/etc/resolv.conf");
 if (r.error) return r;   /* LC_ERR_NAMETOOLONG, or LC_ERR_INVAL for a ".." */
 ```
 
-A symlink in the joined path can still lead out of `rootfs` when it is opened: the text cannot see it. `lc_openat_in` of `io.h` opens a path confined to a directory, and [Contracts](contracts.html#paths) gives the rules each function is held to.
+A path so joined stays in `rootfs` as text only: used by name, to open, write, make a directory or mount there, it follows `rootfs`'s symlinks, out of it too, which the text cannot see. To stay in the root, give the call the root's fd and the path in it: `lc_openat_in` of `io.h` opens there, `LC_FILE_WRITE_IN_ROOT` writes, `lc_directory_create_all_at` with `LC_DIRECTORY_IN_ROOT` makes directories and gives an fd to mount on, and `LC_WALK_IN_ROOT` starts a walk there. [Contracts](contracts.html#paths) gives the rules each function is held to.
 
 {.source}
 Header: `include/lightc/path.h`. Source: `src/path.c`.
@@ -426,6 +471,10 @@ Headers: `include/lightc/parse.h`, `string.h`. Source: `src/parse.c`, `src/strin
 
 ## Sorting {#sort}
 
+:::note
+**Leaving lightc: 0.3.0 removes `sort.h`.** lightc keeps to what a runtime needs, and a sort only computes on the bytes it is handed, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it.
+:::
+
 `sort.h`'s `lc_sort(base, count, size, compare, context)` sorts an array in place: the `count` elements of `size` bytes at `base`, into the order `compare` gives. `compare(a, b, context)` returns a negative number when `a` goes before `b`, a positive one when it goes after, and 0 when either order will do, as `lc_string_compare` and `lc_bytes_compare` do; `context` is passed to it untouched, for what the comparison needs, such as the text that elements holding offsets point into.
 
 It is a heapsort: at most 2 n log2 n + 2 n comparisons for n elements, whatever their order, about n log2 n for most arrays, and about 3 n when all the elements are equal. It swaps elements where they lie, eight bytes at a time and then the bytes left, so an element may be of any size and at any alignment; it allocates nothing, uses no recursion and makes no system call, so a signal handler and the child of a raw clone can call it. With `count` 0 or 1, or `size` 0, there is nothing to order: it reads and writes nothing, never calls `compare`, and `base` may be `NULL`.
@@ -452,6 +501,10 @@ lc_sort(entries, count, sizeof entries[0], by_name, (void *)text);   /* text is 
 Header: `include/lightc/sort.h`. Source: `src/sort.c`.
 
 ## Digests {#digest}
+
+:::note
+**Leaving lightc: 0.3.0 removes `digest.h`, SHA-256 and CRC-32 both.** lightc keeps to what a runtime needs, and a digest only computes on the bytes it is handed, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it.
+:::
 
 `digest.h` has two digests of bytes. SHA-256, as FIPS 180-4 gives it, names content: the digest of a file, a blob or a layer, which a content-addressed store keeps it under and a reader checks it against. CRC-32, as gzip computes it, catches a corrupt or cut-short copy, as gzip, zip and PNG use it; it is no defence against bytes changed on purpose, which SHA-256 is. None of the calls makes a system call, allocates, keeps state of its own or fails, so they return plain values, not `lc_result`, and a signal handler, the child of a raw clone and threads at once, each with a context of its own, can call them.
 
@@ -490,6 +543,10 @@ Each reads the bytes it is given and none before or after them, a byte at a time
 Header: `include/lightc/digest.h`. Source: `src/sha256.c`, `src/crc32.c`.
 
 ## Decompression {#inflate}
+
+:::note
+**Leaving lightc: 0.3.0 removes `deflate.h`.** lightc keeps to what a runtime needs, and a codec only computes on the bytes it is handed, so it belongs in a library of its own built on lightc. 0.2.x keeps it, changed only to fix it.
+:::
 
 `deflate.h` decodes DEFLATE, as RFC 1951 gives it, and gzip, as RFC 1952 wraps it: the compression of `.gz` files, of an image's gzip layers, of zip and PNG. It is a stream decoder in a state the caller owns, an `lc_inflate_state` of 39,792 bytes with nothing to free, the 32 KiB window of past output and the block's Huffman tables in it. It makes no system call, allocates nothing and keeps no state of its own, so a process whose seccomp filter allows little more than `read` and `write` can unpack with it, and so can a signal handler, the child of a raw clone and threads at once, each with a state of its own.
 
@@ -572,15 +629,23 @@ Headers: `include/lightc/format.h`, `string.h`. Source: `src/format.c`, `src/str
 
 `log.h` writes leveled lines, `[INFO  tid:1234] message` in text mode or `{"ts":…,"level":"INFO","msg":"message","tid":1234}` in JSON, to fd 2 or to the fd that `lc_log_set_output` gives. Each line goes out in one system call with no lock, so lines of several threads and processes never mix in an `O_APPEND` file, a child can log after fork, and a signal handler can log at any time.
 
-A message is always one line. In text mode each control byte of it, below 0x20 or 0x7f, goes out as `\xNN`, with two lowercase hex digits, and a backslash as `\\`:
+A message is always one line of valid UTF-8, whatever bytes it holds. Both modes walk it a UTF-8 sequence at a time, as RFC 3629 has them, and replace each byte from 0x80 up that starts no well-formed sequence: a continuation byte with no lead, C0, C1, F5 to FF, or the first byte of an overlong form, a surrogate, a code point past U+10FFFF or a sequence cut short. They replace that one byte and go on at the next, so `E2 82 41`, a sequence that an `A` cuts short, is two replacements, then `A`. In text mode each control byte, below 0x20 or 0x7f, goes out as `\xNN`, with two lowercase hex digits, and so does each byte of a C1 control, U+0080 to U+009F, of U+2028 and U+2029, and each byte replaced; a backslash goes out as `\\`:
 
 | Message, as a C string | Text line |
 |---|---|
 | `"user bob\n[ERROR tid:1] forged"` | `[INFO  tid:1234] user bob\x0a[ERROR tid:1] forged` |
 | `"\x1b[2J"`, which clears a terminal | `[INFO  tid:1234] \x1b[2J` |
+| `"\xc2\x9b" "2J"`, U+009B, CSI, which clears one too | `[INFO  tid:1234] \xc2\x9b2J` |
+| `"one\xe2\x80\xa8two"`, U+2028 between two words | `[INFO  tid:1234] one\xe2\x80\xa8two` |
+| `"user=\xff"`, a byte of no UTF-8 sequence | `[INFO  tid:1234] user=\xff` |
+| `"caf\xc3\xa9"` | `[INFO  tid:1234] café` |
 | `"C:\\temp"` | `[INFO  tid:1234] C:\\temp` |
 
-So a newline in a message cannot start a forged line, nor an ESC a terminal's escape sequence, and as `\\` and `\xNN` are the only escapes, the text reads back to the message's bytes. Bytes from 0x80 up, UTF-8's, go out as they are; the C1 controls, U+0080 to U+009F, are not looked for, as `lc_string_has_control` does not look for them. A message with no byte to escape is written from where it is, whatever its length. A line with one is built in a buffer of 1024 bytes on the stack, its prefix and newline among them, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence and ends in `...`, as `LC_PRINT_LINE`'s does. A JSON line escapes as JSON does, `\n`, `\\` and `\u001b`, and is cut to 1024 bytes too, still valid JSON.
+So a newline in a message cannot start a forged line, nor an ESC or a C1 control a terminal's escape sequence; U+0085, U+2028 and U+2029, which end a line for a reader that splits lines the Unicode way, cannot split one; and as `\\` and `\xNN` are the only escapes, the text reads back to the message's bytes. Every other byte below 0x80, and every other well-formed sequence, goes out as it is. `lc_string_has_control` does not look for the C1 controls, as it takes the bytes from 0x80 up as UTF-8's, so a text it passes can still hold one, which the log escapes. A message with nothing to escape is written from where it is, whatever its length. A line with something to escape is built in a buffer of 1024 bytes on the stack, its prefix and newline among them, and one that does not fit is cut after a whole escape and a whole UTF-8 sequence and ends in `...`, as `LC_PRINT_LINE`'s does.
+
+A JSON line escapes as JSON does: `"` and `\` as `\"` and `\\`, a newline, a carriage return and a tab as `\n`, `\r` and `\t`, and every other byte below 0x20 as `\u00XX`, such as `\u001b`. It writes a C1 control as `\u0080` to `\u009f`, U+2028 and U+2029 as `\u2028` and `\u2029`, and each byte replaced as `\ufffd`, the replacement character, so that the line is UTF-8, as RFC 8259 requires of JSON text, and a strict collector takes it: `"user=\xff"` gives `"msg":"user=\ufffd"`. 0x7f and every other well-formed sequence go out as they are. A JSON line is always built in 1024 bytes on the stack, and one that does not fit is cut after a whole escape and a whole sequence, still valid JSON.
+
+Each call that takes a level takes one above `LC_LOG_ERROR` as `LC_LOG_ERROR`, and one below `LC_LOG_DEBUG`, as `(lc_log_level)-1`, as `LC_LOG_DEBUG`, and `lc_log_set_level` takes the minimum so too: no message is lost, and no level reads past the tables of the levels' tags and names.
 
 `lc_log_reopen(path)` reopens the log once a rotation has renamed it, as logrotate's `postrotate` asks a daemon to with a SIGHUP:
 
@@ -597,9 +662,9 @@ lc_log_set_output(fd);                         /* stderr stays where it was */
 if (lc_signal_handle(LC_SIGHUP, reopen_log).error) return 1;
 ```
 
-It opens path with `O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY`, and a file it makes gets mode 0600 less the umask, since a log can hold what not every user of the machine may read; a file that is there, as the one logrotate's `create` makes, keeps its mode. It then dup3s the new fd over the log fd and closes the new one. The log fd keeps its number and its close-on-exec flag and is never closed, so a thread that logs meanwhile never writes to a closed fd, or to one that another open took, and each line goes whole to one file: a `writev` that began before the swap holds the old file until it returns. Only the tail that follows a short write, which a regular file gives only on an error or a signal, can go to the new file. With the default output, fd 2, stderr itself becomes the file, for every write to fd 2 and for the children the program starts. Two threads that reopen at once both succeed, and the log goes on in the file of the swap that ran last.
+It opens path with `O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW`, and `O_NONBLOCK`, `O_NOCTTY` and `O_CLOEXEC`, and takes a regular file only, as one `statx` of the new fd tells, before it touches the log fd: a symlink at the end of path is refused rather than followed, and the open of a FIFO does not wait for a reader. `O_NOCTTY` is there as on every open of a path in lightc, though the kernel gives a write-only open no controlling terminal anyway. It then clears `O_NONBLOCK`, so the file is as one opened without it. A file it makes gets mode 0600 less the umask, since a log can hold what not every user of the machine may read; a file that is there, as the one logrotate's `create` makes, keeps its mode. It then dup3s the new fd over the log fd and closes the new one. The log fd keeps its number and its close-on-exec flag and is never closed, so a thread that logs meanwhile never writes to a closed fd, or to one that another open took, and each line goes whole to one file: a `writev` that began before the swap holds the old file until it returns. Only the tail that follows a short write, which a regular file gives only on an error or a signal, can go to the new file. With the default output, fd 2, stderr itself becomes the file, for every write to fd 2 and for the children the program starts. Two threads that reopen at once both succeed, and the log goes on in the file of the swap that ran last.
 
-It returns 0 in `.value`, or in `.error` the errno of the open, such as `LC_ERR_NOENT` or `LC_ERR_ACCES`, `LC_ERR_INTR` when a signal cuts short an open that waits, as one of a FIFO that no reader has opened does, or `LC_ERR_BADF` when the log fd is not open; the log then goes on as it was, and no fd is left open. It takes no lock, allocates nothing and writes no state of the library, so a signal handler and the child of a raw clone can call it.
+It returns 0 in `.value`, or in `.error` `LC_ERR_LOOP` for a symlink, `LC_ERR_ISDIR` for a directory, `LC_ERR_NXIO` for a FIFO that no reader holds or a socket, `LC_ERR_NODEV` for a FIFO that a reader holds or a device, `LC_ERR_BADF` when the log fd is not open, the errno of the open, such as `LC_ERR_NOENT`, `LC_ERR_ACCES`, or `LC_ERR_AGAIN` for a file that another process holds a lease on, of the `statx` that checks the file, or `LC_ERR_NODATA` when it gives no type, or of the `fcntl` that clears `O_NONBLOCK`; the log then goes on as it was, and no fd is left open. A log that is no regular file at a path of the program's own, as a FIFO that a collector reads, is not one to reopen by path: the program opens it itself and gives the fd to `lc_log_set_output`. It takes no lock, allocates nothing and writes no state of the library, so a signal handler and the child of a raw clone can call it.
 
 {.source}
 Header: `include/lightc/log.h`. Source: `src/log.c`. `tests/test_log.c` logs from 4 threads across 100 rotations and finds each line once, whole, in one of the 101 files.
@@ -783,7 +848,7 @@ Header: `include/lightc/cpu.h`. Source: `src/cpu.c`. `tests/test_cpu.c` compares
 
 A program on lightc can include the compiler's intrinsics headers, `<immintrin.h>`, `<x86intrin.h>` and `<cpuid.h>` on x86_64 and `<arm_neon.h>` on aarch64, also under `-nostdinc`. Of these, only GCC's `<immintrin.h>` reaches a header of the C library: its `<xmmintrin.h>` includes `<mm_malloc.h>`, and GCC's `mm_malloc.h` writes `_mm_malloc` and `_mm_free` on `malloc`, `posix_memalign` and `free`, so it includes `<stdlib.h>`. clang's `<xmmintrin.h>` includes its `mm_malloc.h` only in a hosted build, and `-ffreestanding` makes the build freestanding.
 
-So `ninja install` puts a `mm_malloc.h` of lightc's in `include/lightc/compat/`, and `lightc.pc`'s Cflags pass that directory with `-I`. A compiler searches every `-I` directory before any `-isystem` one, and before its own, so lightc's is found first whichever order the flags come in, as here:
+So `ninja install` puts a `mm_malloc.h` of lightc's in `include/lightc/compat/`, and `lightc.pc`'s Cflags pass that directory with `-I`. A compiler searches every `-I` directory before any `-isystem` one, and before its own, so lightc's is found first whichever order the flags come in, as here, where `--libs` link a static PIE, as from 0.2.2, whose code a compiler that does not make PIE code by default makes with `$(pkg-config --variable=cflags_pie lightc)` added after `--cflags` ([Example](index.html#example)):
 
 ```sh
 cc -nostdinc -isystem $(cc -print-file-name=include) $(pkg-config --cflags lightc) \
@@ -815,7 +880,7 @@ Each returns an `int64_t`, which never wraps, and 0 when its clock cannot be rea
 | Function | Result |
 |---|---|
 | `lc_proc_path(buf, size, pid, name)` | `/proc/<pid>/<name>`, or `/proc/self/<name>` for pid 0, with `name` joined as `lc_path_join` joins, so `"stat"` and `"/stat"` are one; a `NULL` name gives the directory. It never cuts a path that does not fit, and gives `LC_ERR_NAMETOOLONG` with the length it needs, as `path.h` does |
-| `lc_process_start_time(pid)` | field 22 of `/proc/<pid>/stat`, when the process started, in clock ticks of `CLOCK_BOOTTIME` since boot: `lc_auxv_get(LC_AT_CLKTCK)` a second, 100 on x86_64 and aarch64. The fields are counted from the last `)` of the line, as a process can name itself `a) (b`; `LC_ERR_SRCH` once the process is reaped, and `LC_ERR_BADMSG` for a line it cannot read |
+| `lc_process_start_time(pid)` | field 22 of `/proc/<pid>/stat`, when the process started, in clock ticks of `CLOCK_BOOTTIME` since boot: `lc_auxv_get(LC_AT_CLKTCK)` a second, 100 on x86_64 and aarch64. The fields are counted from the last `)` of the line, as a process can name itself `a) (b`; `LC_ERR_SRCH` once the process is reaped, and for a stat file that is not the procfs's at `/proc`, as where `/proc` is a plain directory or a symlink, as a container's root holds before procfs is mounted there, and `LC_ERR_BADMSG` for a line it cannot read |
 
 A pid is free again once its process is reaped, so a pid alone does not tell one process from a later one that took it. A pid and its start time do:
 
@@ -828,5 +893,19 @@ bool same = now.error == 0 && then.error == 0 && now.value == then.value;
 
 A process that has ended but is not yet reaped keeps its start time. Neither function allocates or touches any state of the library, so a signal handler and the child of a raw clone can call both. [Contracts](contracts.html#proc) gives the rules each is held to.
 
+A pidfd tells a process apart for good, where the caller may open one, as for its own child. `lc_userns_set_maps` of `userns.h` names its target by a pid, and writes the maps of whatever process holds that pid when it opens the files: if the child the maps were meant for has ended and been reaped, as by a `SIGCHLD` handler or a thread that waits for any child, and another process has taken its pid in a user namespace of its own, that process gets the ids. `lc_userns_set_maps_pidfd` names the target by a pidfd, which refers to one process whatever becomes of its pid, and gives `LC_ERR_SRCH`, with nothing written, once that process is reaped; its maps, flags, checks and value are `lc_userns_set_maps`'s. A container runtime that starts its child with `LC_SPAWN_PIDFD` has the pidfd:
+
+```c
+lc_spawn_options options = { .path = init_path, .argv = argv, .envp = envp, .flags = LC_SPAWN_PIDFD };
+lc_spawn_result child;
+lc_result r = lc_process_spawn(&options, NULL, 0, &child);
+if (r.error != 0) return r;
+/* The child makes a user namespace of its own, then says so through a pipe. */
+lc_id_range uids[1] = { { 0, uid, 1 } }, gids[1] = { { 0, gid, 1 } };   /* 0 inside: the runtime's own ids */
+r = lc_userns_set_maps_pidfd(child.pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+```
+
+The call reads the pid from the pidfd's fdinfo through `/proc`, opens that pid's directory there, and asks the pidfd whether the process has been reaped before it opens a file relative to that directory, so the files it writes are the child's. It allocates nothing and touches no state of the library either. [Contracts](contracts.html#userns) gives the rules it is held to.
+
 {.source}
-Headers: `include/lightc/time.h`, `process.h`. Source: `src/time.c`, `src/proc.c`.
+Headers: `include/lightc/time.h`, `process.h`, `userns.h`. Source: `src/time.c`, `src/proc.c`, `src/userns.c`.

@@ -1,7 +1,30 @@
 /*
  * lightc — linker script
- * Two segments: text (R+X) and data (R+W), plus a non-executable stack,
- * and a note segment for the build ID inside the text one.
+ * Three segments: read-only data (R), text (R+X) and data (R+W), plus a
+ * non-executable stack, and a note segment for the build ID inside the
+ * read-only one.
+ *
+ * The read-only segment holds, from the ELF header on, the build ID,
+ * .rodata, and the words that hold addresses and are only read: the
+ * constant data the compiler puts in .data.rel.ro, as every source
+ * compiles with -fPIE, such as a const table of function pointers, and
+ * the GOT. A static executable relocates nothing at run time, so the link
+ * fills them, and the kernel maps them read-only and not executable from
+ * the first instruction on: a bug that lets a program's input write its
+ * memory cannot retarget a function pointer of such a table, nor run
+ * .rodata as code. A static PIE must write those words as it relocates
+ * itself, and lightc-pie.ld gives them a segment of their own that the
+ * startup makes read-only before main.
+ *
+ * Each segment starts on the next max page in the address space, at the
+ * same offset within the page as in the file, so no two share a (up to 64
+ * KiB) page and the file needs no padding. The kernel maps each over
+ * whole pages, so the bytes of the file page that two segments share are
+ * mapped in both, each at its own address with its own protection: the
+ * last bytes of .rodata, for one, are also in the first page of the
+ * text's mapping, executable, at an address below .text. Only padding the
+ * file to the page, as ld -z separate-code does, would keep them out,
+ * for up to a page of file in every program.
  */
 
 ENTRY(_start)
@@ -15,10 +38,11 @@ ASSERT(!DEFINED(_DYNAMIC),
 
 PHDRS
 {
-    text  PT_LOAD FLAGS(5);          /* R+X */
-    data  PT_LOAD FLAGS(6);          /* R+W */
-    note  PT_NOTE FLAGS(4);          /* R: the build ID */
-    stack PT_GNU_STACK FLAGS(6);     /* non-executable stack */
+    rodata PT_LOAD FLAGS(4);         /* R */
+    text   PT_LOAD FLAGS(5);         /* R+X */
+    data   PT_LOAD FLAGS(6);         /* R+W */
+    note   PT_NOTE FLAGS(4);         /* R: the build ID */
+    stack  PT_GNU_STACK FLAGS(6);    /* non-executable stack */
 }
 
 SECTIONS
@@ -34,25 +58,39 @@ SECTIONS
      * functions of the .S files as those of the C sources. */
 
     /* The build ID that --build-id writes, which lightc's link flags ask
-     * for: first in the text segment, so it lies in the file's first page,
-     * which a core dump keeps of each mapping of an ELF file, and a crash
-     * report or a debug file can be matched to the build. Every other note
-     * is discarded below; this rule comes first, so it wins. */
-    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :text :note
+     * for: first in the read-only segment, so it lies in the file's first
+     * page, which a core dump keeps of each mapping of an ELF file, and a
+     * crash report or a debug file can be matched to the build. Every
+     * other note is discarded below; this rule comes first, so it wins. */
+    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :rodata :note
+
+    .rodata : {
+        *(.rodata)
+        *(.rodata.*)
+    } :rodata
+
+    /* The words that hold addresses and are only read, which the link
+     * fills: read-only from the first instruction on, as above. These
+     * rules come before .data's, whose .data.* would take .data.rel.ro.*
+     * too, so they win. */
+    .data.rel.ro : {
+        *(.data.rel.ro.local .data.rel.ro.local.*)
+        *(.data.rel.ro .data.rel.ro.*)
+    } :rodata
+    .got      : { *(.got) *(.igot) } :rodata
+    .got.plt  : { *(.got.plt) *(.igot.plt) } :rodata
+
+    /* Next max-page in the address space, same offset within the page: the
+     * text never shares a (up to 64 KiB) page with the read-only data, yet
+     * the file needs no padding. */
+    . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
 
     .text : {
         *(.text)
         *(.text.*)
     } :text
 
-    .rodata : {
-        *(.rodata)
-        *(.rodata.*)
-    } :text
-
-    /* Next max-page in the address space, same offset within the page: the RW
-     * segment never shares a (up to 64 KiB) page with R+X text, yet needs no
-     * file padding. */
+    /* The same for the RW segment, after the text. */
     . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
 
     .data : {

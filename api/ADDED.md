@@ -7,11 +7,26 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
+| 0.2.2 | 2026-12-12 | 20299 | 4 | 7 | 0 |
 | 0.2.1 | 2026-12-04 | 20199 | 3 | 11 | 2 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 100 | 235 | 51 |
+| All | | | 104 | 242 | 51 |
+
+## 0.2.2, 2026-12-12
+
+What 0.2.2 added to 0.2.1.
+
+| Macro | Name | Header | Purpose |
+| --- | --- | --- | --- |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_context_init` | `lightc/coroutine.h` | Set `context` so that the first lc_coroutine_switch to it enters `entry` on the stack mapped at [base, base + total), as lc_coroutine_stack_map gives them. |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_stack_map` | `lightc/coroutine.h` | Map a stack for a coroutine: `usable` bytes above a PROT_NONE guard of one page, so that an overflow faults where it starts instead of running into the mapping below. |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_stack_unmap` | `lightc/coroutine.h` | Unmap a stack that lc_coroutine_stack_map mapped, given the base and *total that call gave. |
+| `LC_HAS_COROUTINE_CONTEXT` | `lc_coroutine_switch` | `lightc/coroutine.h` | Save the calling context into `save` and enter the one in `restore`, which goes on from where it last called this, or, the first time, enters the entry of lc_coroutine_context_init. |
+| `LC_HAS_DIRECTORY_CREATE_ALL_AT` | `lc_directory_create_all_at` | `lightc/io.h` | Make the directory at path, relative to the directory dirfd is open on, with each directory above it that is missing, as lc_directory_create_all does relative to the current one. |
+| `LC_HAS_FILE_READ_ALL_AT` | `lc_file_read_all_at` | `lightc/io.h` | Read the whole of the regular file at path, at most max_size bytes, into a heap-allocated buffer: anything that is not a regular file is refused before a byte is read. |
+| `LC_HAS_USERNS_SET_MAPS_PIDFD` | `lc_userns_set_maps_pidfd` | `lightc/userns.h` | Write the uid and gid maps of the process that the pidfd pidfd refers to, and deny it setgroups when flags ask, as lc_userns_set_maps does for a pid, but never those of another process that took its pid. |
 
 ## 0.2.1, 2026-12-04
 
@@ -87,7 +102,7 @@ What 0.2.0-rc2 added to 0.2.0-rc1.
 | `LC_HAS_CPU_FEATURES` | `lc_cpu_feature_set` | `lightc/cpu.h` | Type: `typedef uint64_t lc_cpu_feature_set;` |
 | `LC_HAS_DIRECTORY_CREATE_ALL` | `lc_directory_create_all` | `lightc/io.h` | Make the directory at path, with each directory above it that is missing, as mkdir -p does. |
 | `LC_HAS_DIRECTORY_IS_EMPTY` | `lc_directory_is_empty` | `lightc/io.h` | Tell whether the directory at path holds no entry but "." and "..". |
-| `LC_HAS_DIRECTORY_WALK` | `lc_directory_walk` | `lightc/io.h` | Walk the tree at path, relative to dirfd, calling visit(entry, arg) for the directory and each entry below it, depth first, and never following a symlink. |
+| `LC_HAS_DIRECTORY_WALK` | `lc_directory_walk` | `lightc/io.h` | Walk the tree at path, relative to dirfd, calling visit(entry, arg) for the directory and each entry below it, depth first, and following no symlink below path. |
 | `LC_HAS_DIRECTORY_WALK` | `lc_directory_walk_path` | `lightc/io.h` | Write the path of entry from the walk's start into buf, of size bytes, with a NUL: "." for the start, the name for an entry of it, and the names of the directories between before it, each with a "/" after it, as "a/b/name", deeper. |
 | `LC_HAS_DIRECTORY_WALK` | `lc_directory_walk_entry` | `lightc/io.h` | Type: `typedef struct { ... } lc_directory_walk_entry;` |
 | `LC_HAS_DIRECTORY_WALK` | `lc_directory_walk_fn` | `lightc/io.h` | Type: `typedef int32_t (*lc_directory_walk_fn)(const lc_directory_walk_entry *entry, void *arg);` |

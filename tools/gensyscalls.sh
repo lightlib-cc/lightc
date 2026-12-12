@@ -432,6 +432,25 @@ table_head() {
  *   #define ON_TARGET(name, err) _Static_assert(NR(name) >= 0, #name);
  *   DENY(ON_TARGET)
  *
+ * On x86_64, a kernel built with x32 support also runs the calls of the
+ * x32 ABI, whose numbers have LC_SYS_X32_BIT set, and seccomp gives such a
+ * call the arch AUDIT_ARCH_X86_64, as any x86_64 call, so it passes the
+ * arch check, and its number is no row's. So a filter that refuses the
+ * calls of its rows and allows the rest, as one made from deny[] does,
+ * also refuses every number with that bit set, after the arch check and
+ * before the rows, or a call it refuses can get through as a call of x32.
+ * With <linux/filter.h>'s macros, after the load of seccomp_data.nr:
+ *
+ *   #if !defined(TARGET_AARCH64)
+ *   BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, LC_SYS_X32_BIT, 0, 1),
+ *   BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | LC_ERR_NOSYS),
+ *   #endif
+ *
+ * which answers such a call as a kernel built without x32 does. A filter
+ * that allows the calls of its rows and refuses the rest needs no such
+ * check, as no x32 number is a row of it: no LC_SYS_X86_64_<name> has the
+ * bit set.
+ *
  * This header includes nothing, lightc's or the kernel's, and refers to
  * nothing in the library, so a test or a filter generator, built with a C
  * library or without one, can include it alone. So it is the one lightc
@@ -451,6 +470,15 @@ table_head() {
 
 _Static_assert(AUDIT_ARCH_X86_64 == 0xc000003eU && AUDIT_ARCH_AARCH64 == 0xc00000b7U,
                "AUDIT_ARCH_X86_64 or AUDIT_ARCH_AARCH64 is not the kernel's value");
+
+/*
+ * On x86_64, a call whose number has this bit set is a call of the x32
+ * ABI, which a kernel built with x32 support runs, and seccomp gives it the
+ * arch AUDIT_ARCH_X86_64, as any x86_64 call. It is the x86_64
+ * <asm/unistd.h>'s __X32_SYSCALL_BIT, bit 30, and is defined on either
+ * arch, as the numbers are; no aarch64 number has it.
+ */
+#define LC_SYS_X32_BIT 0x40000000
 
 /* Each syscall, by name: its number on x86_64, then on aarch64. */
 EOF

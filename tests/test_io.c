@@ -1715,6 +1715,240 @@ static void test_file_sync_parent(void) {
     write_dir_remove();
 }
 
+/* ===== lc_file_read_all_at =====
+ *
+ * Each test makes READ_AT_DIR, empty, at its start, with what it reads, and
+ * removes it at its end. Its reads by a root's lookup, with
+ * LC_FILE_READ_IN_ROOT, are in test_openat, which has the roots. The /proc
+ * file is /proc/version, which qemu-user, CI's aarch64 lane, does not
+ * stand in for, so that it reads the same twice.
+ */
+#define READ_AT_DIR      "build/test_io_read_at.dir"
+#define READ_AT_PROC     "/proc/version"
+#define READ_AT_WAIT_MS  2000
+
+/* Make READ_AT_DIR, empty: an O_PATH dirfd on it, or -1. */
+static int32_t read_at_start(void) {
+    (void)dir_empty_out(READ_AT_DIR, 1);
+    (void)lc_kernel_unlinkat(AT_FDCWD, READ_AT_DIR, AT_REMOVEDIR);
+    if (lc_kernel_mkdirat(AT_FDCWD, READ_AT_DIR, 0700) != 0) return -1;
+    return (int32_t)lc_kernel_open_file(READ_AT_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+}
+
+/* Close dir, and remove READ_AT_DIR with what it holds. */
+static void read_at_end(int32_t dir) {
+    lc_kernel_close_file(dir);
+    TEST_ASSERT(dir_empty_out(READ_AT_DIR, 1));
+    TEST_ASSERT_EQ(lc_kernel_unlinkat(AT_FDCWD, READ_AT_DIR, AT_REMOVEDIR), 0);
+}
+
+/* Does lc_file_read_all_at(dir, path, flags, max_size) read the n bytes of
+ * text, and give n as its value? n 0 wants the empty file's result, no
+ * buffer. */
+static bool reads(int32_t dir, const char *path, int32_t flags, size_t max_size,
+                  const void *text, size_t n) {
+    uint8_t *data = (uint8_t *)(uintptr_t)1;    /* not what the call leaves */
+    size_t size = 1;
+    lc_result r = lc_file_read_all_at(dir, path, flags, max_size, &data, &size);
+    bool ok = r.error == 0 && r.value == (int64_t)n && size == n &&
+              (n == 0 ? data == NULL : data != NULL && lc_bytes_compare(data, text, n) == 0);
+    if (r.error == 0) lc_heap_free(data);
+    return ok;
+}
+
+/* The error of lc_file_read_all_at(dir, path, flags, max_size): -1 when it
+ * read, -2 when it failed but left a buffer or a size. */
+static int32_t read_error(int32_t dir, const char *path, int32_t flags, size_t max_size) {
+    uint8_t *data = (uint8_t *)(uintptr_t)1;
+    size_t size = 1;
+    lc_result r = lc_file_read_all_at(dir, path, flags, max_size, &data, &size);
+    if (r.error == 0) {
+        lc_heap_free(data);
+        return -1;
+    }
+    return data == NULL && size == 0 ? r.error : -2;
+}
+
+/* How many of the fds from 0 to 255 are open. */
+static int32_t fds_open(void) {
+    int32_t count = 0;
+    for (int32_t fd = 0; fd < 256; fd++)
+        if (lc_kernel_fcntl(fd, F_GETFD, 0) >= 0) count++;
+    return count;
+}
+
+/* A regular file reads whole, by a path relative to the dirfd, an O_PATH
+ * one, or from the current directory, and larger than a first allocation
+ * too. An empty file gives 0 and no buffer, with any bound. */
+static void test_file_read_all_at_reads_regular_files(void) {
+    int32_t dir = read_at_start();
+    TEST_REQUIRE(dir >= 0);
+    static uint8_t big[3 * 4096 + 17];
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)(i * 7 + 3);
+    TEST_REQUIRE_OK(lc_file_write_all(READ_AT_DIR "/small", "small file\n", 11));
+    TEST_REQUIRE_OK(lc_file_write_all(READ_AT_DIR "/big", big, sizeof big));
+    TEST_REQUIRE_OK(lc_file_write_all(READ_AT_DIR "/empty", "", 0));
+    int32_t fds = fds_open();
+
+    TEST_ASSERT(reads(dir, "small", 0, 4096, "small file\n", 11));
+    TEST_ASSERT(reads(AT_FDCWD, READ_AT_DIR "/small", 0, 4096, "small file\n", 11));
+    TEST_ASSERT(reads(dir, "big", 0, SIZE_MAX, big, sizeof big));
+    TEST_ASSERT(reads(dir, "empty", 0, 4096, NULL, 0));
+    TEST_ASSERT(reads(dir, "empty", 0, 0, NULL, 0));
+    TEST_ASSERT(reads(dir, "empty", 0, SIZE_MAX, NULL, 0));
+    TEST_ASSERT_EQ(fds_open(), fds);
+    read_at_end(dir);
+}
+
+/* max_size bounds what is read: a file of max_size bytes reads, and one of
+ * max_size + 1 gives LC_ERR_FBIG and no buffer. max_size 0 reads only an
+ * empty file, and SIZE_MAX any. */
+static void test_file_read_all_at_bound(void) {
+    int32_t dir = read_at_start();
+    TEST_REQUIRE(dir >= 0);
+    static uint8_t big[2 * 4096 + 1];
+    for (size_t i = 0; i < sizeof big; i++) big[i] = (uint8_t)(i * 13 + 1);
+    TEST_REQUIRE_OK(lc_file_write_all(READ_AT_DIR "/small", "small file\n", 11));
+    TEST_REQUIRE_OK(lc_file_write_all(READ_AT_DIR "/big", big, sizeof big));
+    int32_t fds = fds_open();
+
+    TEST_ASSERT(reads(dir, "small", 0, 11, "small file\n", 11));
+    TEST_ASSERT(reads(dir, "small", 0, 12, "small file\n", 11));
+    TEST_ASSERT_EQ(read_error(dir, "small", 0, 10), LC_ERR_FBIG);
+    TEST_ASSERT_EQ(read_error(dir, "small", 0, 1), LC_ERR_FBIG);
+    TEST_ASSERT_EQ(read_error(dir, "small", 0, 0), LC_ERR_FBIG);
+    TEST_ASSERT(reads(dir, "small", 0, SIZE_MAX, "small file\n", 11));
+    TEST_ASSERT(reads(dir, "big", 0, sizeof big, big, sizeof big));
+    TEST_ASSERT_EQ(read_error(dir, "big", 0, sizeof big - 1), LC_ERR_FBIG);
+    TEST_ASSERT_EQ(read_error(dir, "big", 0, 4096), LC_ERR_FBIG);
+    TEST_ASSERT_EQ(fds_open(), fds);
+    read_at_end(dir);
+}
+
+/* A /proc file gives statx a size of 0, whatever it holds, and a sysfs
+ * attribute a page: each reads whole, to its end, and the bound counts
+ * what is read, not the size statx gives. */
+static void test_file_read_all_at_proc_and_sysfs(void) {
+    uint8_t *whole = NULL;
+    size_t size = 0;
+    TEST_REQUIRE_OK(lc_file_read_all(READ_AT_PROC, &whole, &size));
+    TEST_REQUIRE(size > 1);
+    TEST_ASSERT(reads(AT_FDCWD, READ_AT_PROC, 0, size, whole, size));
+    TEST_ASSERT(reads(AT_FDCWD, READ_AT_PROC, LC_FILE_READ_NOFOLLOW, SIZE_MAX, whole, size));
+    TEST_ASSERT_EQ(read_error(AT_FDCWD, READ_AT_PROC, 0, size - 1), LC_ERR_FBIG);
+    lc_heap_free(whole);
+
+    /* Past the first allocation, which a size of 0 makes 4096 bytes: the
+     * buffer grows up to the bound, and no further. smaps holds some KiB,
+     * and changes as the program runs, so only its read is checked. */
+    whole = NULL;
+    size = 0;
+    TEST_ASSERT_OK(lc_file_read_all_at(AT_FDCWD, "/proc/self/smaps", 0, SIZE_MAX, &whole, &size));
+    lc_heap_free(whole);
+    if (size > 6000 + 1024) TEST_ASSERT_EQ(read_error(AT_FDCWD, "/proc/self/smaps", 0, 6000), LC_ERR_FBIG);
+
+    lc_file_info info;
+    if (lc_file_stat(STAT_SYSFS, &info).error == 0) {
+        whole = NULL;
+        size = 0;
+        TEST_REQUIRE_OK(lc_file_read_all(STAT_SYSFS, &whole, &size));
+        TEST_ASSERT(size > 0 && size < info.size);
+        TEST_ASSERT(reads(AT_FDCWD, STAT_SYSFS, 0, size, whole, size));
+        lc_heap_free(whole);
+    }
+}
+
+/* What is not a regular file is refused before a byte is read, and leaves
+ * nothing allocated or open: a directory gives LC_ERR_ISDIR, a FIFO, which
+ * a writer holds with bytes in it, and a device LC_ERR_NODEV, and a socket
+ * LC_ERR_NXIO. /dev/zero, which would give bytes for ever, gives none. */
+static void test_file_read_all_at_refuses_what_is_not_regular(void) {
+    int32_t dir = read_at_start();
+    TEST_REQUIRE(dir >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(dir, "fifo", S_IFIFO | 0600, 0), 0);
+    lc_sysret held = lc_kernel_open_file(READ_AT_DIR "/fifo", O_RDWR | O_NONBLOCK | O_CLOEXEC, 0);
+    TEST_REQUIRE(held >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_write_all((int32_t)held, "unread", 6), (lc_sysret)6);
+    lc_result opened = lc_socket_open(LC_AF_UNIX, LC_SOCK_STREAM, 0);
+    TEST_REQUIRE_OK(opened);
+    test_sockaddr_un address = { .family = LC_AF_UNIX };
+    lc_bytes_copy(address.path, READ_AT_DIR "/sock", sizeof(READ_AT_DIR "/sock"));
+    TEST_REQUIRE_EQ(lc_syscall3(SYS_bind, opened.value, (int64_t)&address, sizeof address), 0);
+    int32_t fds = fds_open();
+
+    TEST_ASSERT_EQ(read_error(dir, ".", 0, 4096), LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(read_error(AT_FDCWD, "/", 0, SIZE_MAX), LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(read_error(dir, "fifo", 0, 4096), LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_error(AT_FDCWD, "/dev/null", 0, 4096), LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_error(AT_FDCWD, "/dev/zero", 0, SIZE_MAX), LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_error(dir, "sock", 0, 4096), LC_ERR_NXIO);
+    TEST_ASSERT_EQ(fds_open(), fds);
+
+    char back[16];
+    TEST_ASSERT_EQ(lc_kernel_read_bytes((int32_t)held, back, sizeof back), (lc_sysret)6);
+    lc_kernel_close_file((int32_t)held);
+    lc_socket_close((int32_t)opened.value);
+    read_at_end(dir);
+}
+
+/* A FIFO that no writer holds is refused at once, where an open without
+ * O_NONBLOCK waits for a writer. The read is made in a child, which the
+ * test kills with SIGKILL if it has not ended within 2 s. */
+static void test_file_read_all_at_fifo_without_writer(void) {
+    int32_t dir = read_at_start();
+    TEST_REQUIRE(dir >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(dir, "fifo", S_IFIFO | 0600, 0), 0);
+
+    lc_sysret pid = lc_kernel_fork();
+    TEST_REQUIRE(pid >= 0);
+    if (pid == 0) {
+        int32_t error = read_error(dir, "fifo", 0, 4096);
+        lc_kernel_exit(error < 0 ? 100 : error);
+    }
+    int32_t status = 0;
+    lc_sysret reaped = 0;
+    int64_t start = lc_time_start_timer();
+    while ((reaped = lc_kernel_wait_for_child((int32_t)pid, &status, WNOHANG)) == 0 &&
+           lc_time_elapsed_milliseconds(start) < READ_AT_WAIT_MS)
+        lc_time_sleep_milliseconds(5);
+    if (reaped == 0) {
+        (void)lc_kernel_send_signal((int32_t)pid, SIGKILL);
+        (void)lc_kernel_wait_for_child((int32_t)pid, &status, 0);
+    }
+    TEST_ASSERT_EQ(reaped, pid);
+    TEST_ASSERT_EQ(status, LC_ERR_NODEV << 8);
+    read_at_end(dir);
+}
+
+/* A symlink at the end of path is followed, or refused with
+ * LC_FILE_READ_NOFOLLOW, which gives LC_ERR_LOOP; one on the way is
+ * followed either way, and one to a device is refused as the device is. A
+ * flag but the two, and a NULL path, give LC_ERR_INVAL. */
+static void test_file_read_all_at_symlinks_and_flags(void) {
+    int32_t dir = read_at_start();
+    TEST_REQUIRE(dir >= 0);
+    TEST_REQUIRE_OK(lc_file_write_all(READ_AT_DIR "/target", "target\n", 7));
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("target", dir, "link"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat(".", dir, "here"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("/dev/null", dir, "null"), 0);
+
+    TEST_ASSERT(reads(dir, "link", 0, 4096, "target\n", 7));
+    TEST_ASSERT_EQ(read_error(dir, "link", LC_FILE_READ_NOFOLLOW, 4096), LC_ERR_LOOP);
+    TEST_ASSERT(reads(dir, "here/target", LC_FILE_READ_NOFOLLOW, 4096, "target\n", 7));
+    TEST_ASSERT(reads(dir, "here/link", 0, 4096, "target\n", 7));
+    TEST_ASSERT_EQ(read_error(dir, "here/link", LC_FILE_READ_NOFOLLOW, 4096), LC_ERR_LOOP);
+    TEST_ASSERT_EQ(read_error(dir, "null", 0, 4096), LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_error(dir, "null", LC_FILE_READ_NOFOLLOW, 4096), LC_ERR_LOOP);
+
+    static const int32_t refused[] = { 0x2, 0x4, 0x8, 0x20, LC_FILE_READ_NOFOLLOW | 0x100, -1 };
+    for (size_t i = 0; i < sizeof refused / sizeof refused[0]; i++)
+        TEST_ASSERT_EQ(read_error(dir, "target", refused[i], 4096), LC_ERR_INVAL);
+    TEST_ASSERT_EQ(read_error(dir, NULL, 0, 4096), LC_ERR_INVAL);
+    TEST_ASSERT_EQ(LC_FILE_READ_NOFOLLOW, LC_FILE_WRITE_NOFOLLOW);
+    TEST_ASSERT_EQ(LC_FILE_READ_IN_ROOT, LC_FILE_WRITE_IN_ROOT);
+    read_at_end(dir);
+}
+
 /* ===== File helpers ===== */
 
 /*
@@ -2066,6 +2300,159 @@ static void test_directory_create_all_race(void) {
     helper_dir_remove();
 }
 
+/* The lowest fd that is not open: the same after a call as before it when
+ * the call left no fd open. */
+static int32_t lowest_free_fd(void) {
+    lc_sysret fd = lc_kernel_open_file("/", O_PATH | O_CLOEXEC, 0);
+    if (fd >= 0) lc_kernel_close_file((int32_t)fd);
+    return (int32_t)fd;
+}
+
+/* Is fd an O_PATH, close-on-exec fd of the directory at path, by its
+ * device and inode? It closes fd. */
+static bool held_is(int32_t fd, const char *path) {
+    lc_file_info held, named;
+    bool same = fd >= 0 && lc_is_ok(lc_file_stat_fd(fd, &held)) &&
+                lc_is_ok(lc_file_stat_at(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &named)) &&
+                held.type == LC_DT_DIR && held.inode == named.inode &&
+                held.dev_major == named.dev_major && held.dev_minor == named.dev_minor;
+    if (fd < 0) return false;
+    lc_sysret flags = lc_kernel_fcntl(fd, F_GETFL, 0);
+    lc_sysret fd_flags = lc_kernel_fcntl(fd, F_GETFD, 0);
+    lc_kernel_close_file(fd);
+    return same && flags >= 0 && (flags & O_PATH) && fd_flags >= 0 && (fd_flags & FD_CLOEXEC);
+}
+
+/* lc_directory_create_all_at with flags 0 is lc_directory_create_all
+ * relative to dirfd, an O_PATH one here: its value and its rules, every
+ * symlink followed. An absolute path does not use dirfd. *fd gets an fd of
+ * the directory, made or there, and -1 on an error; no other fd is left
+ * open. */
+static void test_directory_create_all_at_relative(void) {
+    TEST_REQUIRE(helper_dir_make());
+    int32_t free_fd = lowest_free_fd();
+    lc_sysret dir = lc_kernel_open_file(HELPER_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(dir >= 0);
+    int32_t at = (int32_t)dir;
+    int32_t fd = -2;
+
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "one/two", 0750, 0, &fd), 2);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one/two"));
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/one").mode, made_mode(0750));
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/one/two").mode, made_mode(0750));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "one/two", 0750, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one/two"));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "one/three//", 0700, 0, NULL), 1);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "four/./five/../six", 0700, 0, NULL), 3);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/four/six").type, LC_DT_DIR);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, ".", 0700, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, HELPER_DIR));
+
+    /* AT_FDCWD, and absolute paths, for which dirfd is not even an fd. */
+    ASSERT_ANSWER(lc_directory_create_all_at(AT_FDCWD, HELPER_DIR "/seven/eight", 0700, 0, &fd), 2);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/seven/eight"));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "/", 0700, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, "/"));
+    ASSERT_ANSWER(lc_directory_create_all_at(-1, "/proc/self", 0700, 0, NULL), 0);
+
+    /* Every symlink is followed, as lc_directory_create_all follows it. */
+    TEST_REQUIRE_OK(lc_file_write_all(HELPER_DIR "/file", "x", 1));
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("one", at, "to-one"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("file", at, "to-file"), 0);
+    TEST_REQUIRE_EQ(lc_kernel_symlinkat("missing", at, "dangling"), 0);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "to-one/nine", 0700, 0, &fd), 1);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one/nine"));
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "to-one", 0700, 0, &fd), 0);
+    TEST_ASSERT(held_is(fd, HELPER_DIR "/one"));
+
+    /* An error: *fd is -1. */
+    static const struct { const char *path; int32_t error; int64_t made; } failing[] = {
+        { "file/a", LC_ERR_NOTDIR, 0 }, { "to-file", LC_ERR_NOTDIR, 0 }, { "file", LC_ERR_NOTDIR, 0 },
+        { "dangling/a", LC_ERR_NOENT, 0 }, { "new/../dangling", LC_ERR_NOENT, 1 },
+    };
+    for (size_t i = 0; i < sizeof failing / sizeof failing[0]; i++) {
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, failing[i].path, 0700, 0, &fd), failing[i].error,
+                     failing[i].made);
+        TEST_ASSERT_EQ(fd, -1);
+    }
+    fd = 5;
+    ASSERT_ERROR(lc_directory_create_all_at(-1, "relative", 0700, 0, &fd), LC_ERR_BADF, 0);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_sysret file = lc_kernel_open_file(HELPER_DIR "/file", O_PATH | O_CLOEXEC, 0);
+    TEST_REQUIRE(file >= 0);
+    ASSERT_ERROR(lc_directory_create_all_at((int32_t)file, "x", 0700, 0, &fd), LC_ERR_NOTDIR, 0);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_kernel_close_file((int32_t)file);
+    TEST_ASSERT(file_is(HELPER_DIR "/file", "x"));
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 8);
+
+    lc_kernel_close_file(at);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    helper_dir_remove();
+}
+
+/* A flag but LC_DIRECTORY_IN_ROOT, each bit the other flags of
+ * <lightc/io.h> take among them, a NULL path, a mode outside 07777, an
+ * empty path and one of 4096 bytes are refused before any system call, as
+ * the faultinject build checks, in a root too, which needs no openat2 for
+ * them. *fd is -1 after each. The kernel gives the rest, as
+ * lc_directory_create_all's. The flags of a lookup in a root share
+ * LC_DIRECTORY_IN_ROOT's bit. */
+static void test_directory_create_all_at_refused(void) {
+    TEST_REQUIRE(helper_dir_make());
+    lc_sysret dir = lc_kernel_open_file(HELPER_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(dir >= 0);
+    int32_t at = (int32_t)dir;
+    int32_t fd;
+    static char name[300], too_long[4200];
+    lc_bytes_fill(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = '\0';
+    long_path(too_long, 4096);
+
+    TEST_ASSERT_EQ(LC_DIRECTORY_IN_ROOT, 0x10);
+    TEST_ASSERT(LC_WALK_IN_ROOT == LC_DIRECTORY_IN_ROOT && LC_FILE_WRITE_IN_ROOT == LC_DIRECTORY_IN_ROOT &&
+                LC_FILE_READ_IN_ROOT == LC_DIRECTORY_IN_ROOT);
+    static const int32_t bad[] = {
+        0x1, 0x2, 0x4, 0x8, 0x20, 0x40, LC_DIRECTORY_IN_ROOT | 0x1, LC_DIRECTORY_IN_ROOT | 0x20,
+        (int32_t)0x80000000u, -1,
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, "a/b", 0700, bad[i], &fd), LC_ERR_INVAL, 0);
+        TEST_ASSERT_EQ(fd, -1);
+        ASSERT_ERROR(lc_directory_create_all_at(at, "a/b", 0700, bad[i], NULL), LC_ERR_INVAL, 0);
+    }
+    static const int32_t flags[] = { 0, LC_DIRECTORY_IN_ROOT };
+    for (size_t i = 0; i < sizeof flags / sizeof flags[0]; i++) {
+        static const struct { int32_t mode; int32_t error; } checks[] = {
+            { 010000, LC_ERR_INVAL }, { -1, LC_ERR_INVAL }, { 0700, LC_ERR_NOENT }, { 0700, LC_ERR_NAMETOOLONG },
+        };
+        const char *paths[] = { "a", "a", "", too_long };
+        for (size_t k = 0; k < sizeof checks / sizeof checks[0]; k++) {
+            fd = 5;
+            ASSERT_ERROR(lc_directory_create_all_at(at, paths[k], checks[k].mode, flags[i], &fd),
+                         checks[k].error, 0);
+            TEST_ASSERT_EQ(fd, -1);
+        }
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, NULL, 0700, flags[i], &fd), LC_ERR_INVAL, 0);
+        TEST_ASSERT_EQ(fd, -1);
+    }
+    ASSERT_ERROR(lc_directory_create_all_at(at, name, 0700, 0, &fd), LC_ERR_NAMETOOLONG, 0);
+    TEST_ASSERT_EQ(dir_count(HELPER_DIR), 0);
+
+    if (lc_kernel_getuid() != 0) {
+        fd = 5;
+        ASSERT_ERROR(lc_directory_create_all_at(at, "locked/inner", 0500, 0, &fd), LC_ERR_ACCES, 1);
+        TEST_ASSERT_EQ(fd, -1);
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(AT_FDCWD, HELPER_DIR "/locked", 0700, 0), 0);
+        TEST_ASSERT_EQ(dir_count(HELPER_DIR "/locked"), 0);
+    }
+    lc_kernel_close_file(at);
+    helper_dir_remove();
+}
+
 /* lc_file_remove_durable removes a file, then finds none, which is no
  * error. It removes a symlink, not its target, and no directory. A sync
  * that fails after the unlink gives its error with value 1. */
@@ -2279,6 +2666,68 @@ static void test_file_helpers_fault_steps(void) {
     ASSERT_ANSWER(lc_file_exists(file), 0);
     helper_dir_remove();
 }
+
+/* lc_directory_create_all_at: what it refuses makes no system call, with
+ * flags 0 and in a root. With flags 0 it makes lc_directory_create_all's
+ * calls relative to dirfd, then, for an fd, one openat, whose error comes
+ * with the number of directories made, which stay, and *fd -1. Without an
+ * fd it makes no openat. A mkdirat that fails leaves those made before it.
+ * No fd is left open. */
+static void test_directory_create_all_at_fault_steps(void) {
+    TEST_REQUIRE(helper_dir_make());
+    lc_sysret dir = lc_kernel_open_file(HELPER_DIR, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(dir >= 0);
+    int32_t at = (int32_t)dir;
+    int32_t free_fd = lowest_free_fd();
+    int32_t fd;
+
+    lc_fault_reset();
+    static const int64_t calls[] = { SYS_mkdirat, SYS_statx, SYS_openat, SYS_openat2, SYS_close };
+    int64_t rules[sizeof calls / sizeof calls[0]];
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) {
+        rules[i] = fail_calls(calls[i], 1, 0, LC_ERR_IO);
+        TEST_REQUIRE(rules[i] >= 0);
+    }
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 0700, 0x40, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 0700, LC_DIRECTORY_IN_ROOT | 0x1, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, NULL, 0700, LC_DIRECTORY_IN_ROOT, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 010000, LC_DIRECTORY_IN_ROOT, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a", 010000, 0, &fd), LC_ERR_INVAL, 0);
+    ASSERT_ERROR(lc_directory_create_all_at(at, "", 0700, LC_DIRECTORY_IN_ROOT, &fd), LC_ERR_NOENT, 0);
+    for (size_t i = 0; i < sizeof calls / sizeof calls[0]; i++) TEST_ASSERT_EQ(lc_fault_hits(rules[i]), 0);
+    lc_fault_reset();
+
+    int64_t rule = fail_calls(SYS_openat, 1, 1, LC_ERR_MFILE);
+    TEST_REQUIRE(rule >= 0);
+    fd = 5;
+    ASSERT_ERROR(lc_directory_create_all_at(at, "a/b/c", 0700, 0, &fd), LC_ERR_MFILE, 3);
+    TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_fault_reset();
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/a/b/c").type, LC_DT_DIR);
+
+    rule = fail_calls(SYS_openat, 1, 0, LC_ERR_MFILE);
+    TEST_REQUIRE(rule >= 0);
+    ASSERT_ANSWER(lc_directory_create_all_at(at, "a/b/c", 0700, 0, NULL), 0);
+    TEST_ASSERT_EQ(lc_fault_hits(rule), 0);
+    lc_fault_reset();
+
+    /* The whole path's mkdirat is the first, "d"'s the second, "d/e"'s the
+     * third. */
+    rule = fail_calls(SYS_mkdirat, 3, 1, LC_ERR_NOSPC);
+    TEST_REQUIRE(rule >= 0);
+    fd = 5;
+    ASSERT_ERROR(lc_directory_create_all_at(at, "d/e/f", 0700, 0, &fd), LC_ERR_NOSPC, 1);
+    TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+    TEST_ASSERT_EQ(fd, -1);
+    lc_fault_reset();
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/d").type, LC_DT_DIR);
+    TEST_ASSERT_EQ(info_of(HELPER_DIR "/d/e").type, LC_DT_UNKNOWN);
+
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    lc_kernel_close_file(at);
+    helper_dir_remove();
+}
 #endif
 
 int main(int argc, char **argv, char **envp) {
@@ -2352,6 +2801,14 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_file_write_no_sync_makes_no_fsync);
 #endif
 
+    /* Bounded reads of regular files */
+    TEST_RUN(test_file_read_all_at_reads_regular_files);
+    TEST_RUN(test_file_read_all_at_bound);
+    TEST_RUN(test_file_read_all_at_proc_and_sysfs);
+    TEST_RUN(test_file_read_all_at_refuses_what_is_not_regular);
+    TEST_RUN(test_file_read_all_at_fifo_without_writer);
+    TEST_RUN(test_file_read_all_at_symlinks_and_flags);
+
     /* File helpers */
     TEST_RUN(test_file_exists_and_is_directory);
     TEST_RUN(test_directory_is_empty);
@@ -2359,9 +2816,12 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_directory_create_all_not_a_directory);
     TEST_RUN(test_directory_create_all_refused);
     TEST_RUN(test_directory_create_all_race);
+    TEST_RUN(test_directory_create_all_at_relative);
+    TEST_RUN(test_directory_create_all_at_refused);
     TEST_RUN(test_file_remove_durable);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_file_helpers_fault_steps);
+    TEST_RUN(test_directory_create_all_at_fault_steps);
 #endif
 
     return test_main();

@@ -36,6 +36,7 @@
 #include "test.h"
 #include <lightc/assert.h>
 #include <lightc/async.h>
+#include <lightc/coroutine.h>
 #include <lightc/event.h>
 #include <lightc/heap.h>
 #include <lightc/io.h>
@@ -645,6 +646,21 @@ static void case_lc_file_read_all(void) {
     (void)lc_file_read_all("/proc/self/stat", &data, &size);
 }
 static void case_lc_file_write_all(void) { enter(); (void)lc_file_write_all("/dev/null", "x", 1); }
+/*
+ * Three reads, which together make every call the function can make: of a
+ * /proc file whole, with openat, statx, read, close and the heap's calls;
+ * of the same in the root "/", with openat2; and of /dev/null, which the
+ * statx refuses.
+ */
+static void case_lc_file_read_all_at(void) {
+    uint8_t *data;
+    size_t size;
+    int32_t slash = (int32_t)lc_kernel_open_file("/", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    enter();
+    (void)lc_file_read_all_at(AT_FDCWD, "/proc/self/stat", 0, 1 << 20, &data, &size);
+    (void)lc_file_read_all_at(slash, "proc/self/stat", LC_FILE_READ_IN_ROOT, 1 << 20, &data, &size);
+    (void)lc_file_read_all_at(AT_FDCWD, "/dev/null", LC_FILE_READ_NOFOLLOW, 0, &data, &size);
+}
 static void case_lc_file_get_size(void) { enter(); (void)lc_file_get_size("/dev/null"); }
 static void case_lc_file_stat(void) { lc_file_info i; enter(); (void)lc_file_stat("/dev/null", &i); }
 static void case_lc_file_stat_at(void) {
@@ -699,6 +715,22 @@ static void case_lc_directory_is_empty(void) { enter(); (void)lc_directory_is_em
 static void case_lc_directory_create_all(void) { enter(); (void)lc_directory_create_all("/", 0755); }
 static void case_lc_file_remove_durable(void) { enter(); (void)lc_file_remove_durable("/dev/lightc-test-index-none"); }
 /*
+ * lc_directory_create_all_at, which makes nothing here. With flags 0 and
+ * an fd, of "/", which is there: the mkdirat that finds it, the statx that
+ * sees a directory and the openat of the fd. In the root "/", a name that
+ * /proc cannot hold: openat2's lookup of the path, which is not there, the
+ * mkdirat of "proc", which is, the lookup of proc, whose fd the call
+ * holds, the mkdirat of the name in it, which procfs refuses, and the
+ * close of that fd. Every call it can make.
+ */
+static void case_lc_directory_create_all_at(void) {
+    int32_t slash = (int32_t)lc_kernel_open_file("/", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    int32_t fd;
+    enter();
+    (void)lc_directory_create_all_at(AT_FDCWD, "/", 0755, 0, &fd);
+    (void)lc_directory_create_all_at(slash, "proc/lightc-test-index-none", 0755, LC_DIRECTORY_IN_ROOT, NULL);
+}
+/*
  * Opening in a root, a write in one and the walk. In a directory the case
  * makes in the suite's own, before enter(), an atomic write in that root
  * opens its directory with openat2 and goes through every step, and one
@@ -708,6 +740,8 @@ static void case_lc_file_remove_durable(void) { enter(); (void)lc_file_remove_du
  * walk goes through /dev and the directories in it, with
  * LC_WALK_SAME_MOUNT, so that it makes its statx, and its path is asked
  * in a visit, after which the case exits.
+ * The walk goes through /dev again from the root "/", with LC_WALK_IN_ROOT,
+ * so that its start is looked up with openat2.
  */
 static void case_lc_openat_in(void) { enter(); (void)lc_openat_in(-1, "x", O_RDONLY, 0); }
 static void case_lc_file_write_all_at(void) {
@@ -733,8 +767,10 @@ static int32_t index_walk_visit(const lc_directory_walk_entry *entry, void *arg)
     return entry->visit == LC_WALK_PRE && entry->depth >= 2 ? LC_WALK_SKIP : 0;
 }
 static void case_lc_directory_walk(void) {
+    int32_t slash = (int32_t)lc_kernel_open_file("/", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
     enter();
     (void)lc_directory_walk(AT_FDCWD, "/dev", LC_WALK_SAME_MOUNT, index_walk_visit, NULL);
+    (void)lc_directory_walk(slash, "dev", LC_WALK_SAME_MOUNT | LC_WALK_IN_ROOT, index_walk_visit, NULL);
 }
 static int32_t index_walk_path(const lc_directory_walk_entry *entry, void *arg) {
     (void)arg;
@@ -962,9 +998,10 @@ static void case_lc_log_string(void) { quiet(); enter(); lc_log_string(LC_LOG_IN
 static void case_lc_log_begin(void) { lc_log_entry e; quiet(); enter(); lc_log_begin(&e, LC_LOG_INFO); }
 static void case_lc_log_commit(void) { lc_log_entry e; quiet(); lc_log_begin(&e, LC_LOG_INFO); enter(); lc_log_commit(&e); }
 static void case_lc_log_is_enabled(void) { enter(); (void)lc_log_is_enabled(LC_LOG_INFO); }
-/* A reopen of /dev/null over the /dev/null of quiet(): every call it can
- * make, and nothing changes. */
-static void case_lc_log_reopen(void) { quiet(); enter(); (void)lc_log_reopen("/dev/null"); }
+/* A reopen over the /dev/null of quiet() of /proc/self/comm, a regular
+ * file the process may open to write, which the case never writes: every
+ * call it can make, and nothing changes. */
+static void case_lc_log_reopen(void) { quiet(); enter(); (void)lc_log_reopen("/proc/self/comm"); }
 
 /* lightc/probe.h: the child has no answer kept yet, as the suite never
  * probes, so each probe makes its calls. */
@@ -1035,6 +1072,16 @@ static void case_lc_userns_set_maps(void) {
     lc_id_range one[1] = { { 0, 100000, 1 } };
     enter();
     (void)lc_userns_set_maps(0, one, 1, one, 1, 0);
+}
+/* The same maps through a pidfd of the case's own process, opened before
+ * enter(): the call signals it 0, reads the pidfd's fdinfo, opens the
+ * process's directory, signals it again, then opens, writes and closes as
+ * lc_userns_set_maps does. */
+static void case_lc_userns_set_maps_pidfd(void) {
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    lc_result pidfd = lc_pidfd_open(lc_kernel_get_process_id(), 0);
+    enter();
+    (void)lc_userns_set_maps_pidfd(pidfd.error == 0 ? (int32_t)pidfd.value : -1, one, 1, one, 1, 0);
 }
 
 /* lightc/path.h: lexical, so each case only calls its function, with any
@@ -1390,6 +1437,46 @@ static void case_lc_heap_trim(void) {
     (void)lc_heap_trim(0);
 }
 
+/* lightc/coroutine.h: only the context functions have cases, so the header
+ * is not in covered below either. The switch's case enters a context on a
+ * stack mapped before enter(), whose entry switches straight back, through
+ * the contexts it finds in coroutine_from and coroutine_to, set before
+ * enter() too: the contexts themselves are on the case's stack. */
+static lc_coroutine_context *coroutine_from, *coroutine_to;
+
+static void coroutine_entry(void) {
+    for (;;) lc_coroutine_switch(coroutine_to, coroutine_from);
+}
+
+static void case_lc_coroutine_stack_map(void) {
+    size_t total;
+    enter();
+    (void)lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total);
+}
+static void case_lc_coroutine_stack_unmap(void) {
+    size_t total = 0;
+    void *base = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total).value;
+    enter();
+    lc_coroutine_stack_unmap(base, total);
+}
+static void case_lc_coroutine_context_init(void) {
+    size_t total = 0;
+    void *base = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total).value;
+    lc_coroutine_context context;
+    enter();
+    lc_coroutine_context_init(&context, base, total, coroutine_entry);
+}
+static void case_lc_coroutine_switch(void) {
+    size_t total = 0;
+    void *base = lc_coroutine_stack_map(LC_COROUTINE_STACK_SIZE, &total).value;
+    lc_coroutine_context from, to;
+    lc_coroutine_context_init(&to, base, total, coroutine_entry);
+    coroutine_from = &from;
+    coroutine_to = &to;
+    enter();
+    lc_coroutine_switch(&from, &to);
+}
+
 /* --- The table --- */
 
 typedef struct {
@@ -1450,12 +1537,14 @@ static const index_case cases[] = {
     CASE(lc_writer_put_signed), CASE(lc_writer_put_string), CASE(lc_writer_put_unsigned),
     CASE(lc_reader_create), CASE(lc_reader_destroy), CASE(lc_reader_is_end), CASE(lc_reader_read_byte),
     CASE(lc_reader_read_bytes), CASE(lc_reader_read_line), CASE(lc_file_read_all), CASE(lc_file_write_all),
+    CASE(lc_file_read_all_at),
     CASE(lc_file_get_size), CASE(lc_directory_open), CASE(lc_directory_next), CASE(lc_directory_close),
     CASE(lc_file_stat), CASE(lc_file_stat_at), CASE(lc_file_stat_fd),
     CASE(lc_file_write_all_flags), CASE(lc_file_sync_parent),
     CASE(lc_file_exists), CASE(lc_file_is_directory), CASE(lc_directory_is_empty),
     CASE(lc_directory_create_all), CASE(lc_file_remove_durable),
     CASE(lc_openat_in), CASE(lc_file_write_all_at), CASE(lc_directory_walk), CASE(lc_directory_walk_path),
+    CASE(lc_directory_create_all_at),
     CASE(lc_file_map), CASE(lc_file_unmap),
 
     CASE(lc_host_to_network_16), CASE(lc_host_to_network_32), CASE(lc_network_to_host_16),
@@ -1501,7 +1590,7 @@ static const index_case cases[] = {
     CASE(lc_proc_path), CASE(lc_process_start_time),
     CASE(lc_close_range), CASE(lc_close_all_except), CASE(lc_process_spawn),
 
-    CASE(lc_userns_set_maps),
+    CASE(lc_userns_set_maps), CASE(lc_userns_set_maps_pidfd),
     CASE(lc_netlink_begin), CASE(lc_netlink_add_data), CASE(lc_netlink_add_attr), CASE(lc_netlink_add_attr_u8),
     CASE(lc_netlink_add_attr_u16), CASE(lc_netlink_add_attr_u32), CASE(lc_netlink_add_attr_string),
     CASE(lc_netlink_nest_begin), CASE(lc_netlink_nest_end), CASE(lc_netlink_finish), CASE(lc_netlink_messages),
@@ -1537,6 +1626,9 @@ static const index_case cases[] = {
     CASE(lc_async_ring_fd),
 
     CASE(lc_heap_collect), CASE(lc_heap_trim),
+
+    CASE(lc_coroutine_stack_map), CASE(lc_coroutine_stack_unmap),
+    CASE(lc_coroutine_context_init), CASE(lc_coroutine_switch),
 };
 
 #define CASE_COUNT (sizeof cases / sizeof cases[0])
@@ -1744,6 +1836,9 @@ static void test_async_h(void)    { check_header("lightc/async.h"); }
 /* heap.h, which is not in covered either, has two: lc_heap_collect's and
  * lc_heap_trim's. */
 static void test_heap_h(void)     { check_header("lightc/heap.h"); }
+/* coroutine.h, which is not in covered either, has four: the context
+ * functions'. */
+static void test_coroutine_h(void) { check_header("lightc/coroutine.h"); }
 
 static void test_every_function_has_a_case(void) {
     TEST_REQUIRE(load_all());
@@ -1815,5 +1910,6 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_deflate_h);
     TEST_RUN(test_async_h);
     TEST_RUN(test_heap_h);
+    TEST_RUN(test_coroutine_h);
     return test_main();
 }

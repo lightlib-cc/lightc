@@ -1,9 +1,13 @@
 /*
  * lightc — tiny linker script for a static PIE (-static-pie)
  * lightc-tiny.ld's layout, linked at 0 for the kernel to map at a random
- * base, with the dynamic segment that the program's relocation of itself
- * reads and the ELF header in the text segment: lightc-pie.ld says more,
- * and what a script of a program's own must hold to link a static PIE.
+ * base, with the segments of lightc-pie.ld: RELRO (RW, read-only before
+ * main), from the ELF header on, read-only data (R), text (R+X) and data
+ * (R+W), a PT_GNU_RELRO header, the dynamic segment that the program's
+ * relocation of itself reads, the build ID's note and a non-executable
+ * stack. lightc-pie.ld says why the RELRO segment is first, what
+ * _start_pie makes read-only, and what a script of a program's own must
+ * hold to link a static PIE.
  */
 
 ENTRY(_start_pie)
@@ -19,41 +23,53 @@ ASSERT(DEFINED(_start_pie),
 
 PHDRS
 {
-    text    PT_LOAD FILEHDR PHDRS FLAGS(5);  /* R+X, from the ELF header on */
-    data    PT_LOAD FLAGS(6);                /* R+W */
-    dynamic PT_DYNAMIC FLAGS(6);             /* RW: the dynamic section */
-    note    PT_NOTE FLAGS(4);                /* R: the build ID */
-    stack   PT_GNU_STACK FLAGS(6);           /* non-executable stack */
+    relro     PT_LOAD FILEHDR PHDRS FLAGS(6);  /* RW, read-only before main */
+    rodata    PT_LOAD FLAGS(4);                /* R */
+    text      PT_LOAD FLAGS(5);                /* R+X */
+    data      PT_LOAD FLAGS(6);                /* R+W */
+    dynamic   PT_DYNAMIC FLAGS(6);             /* RW: the dynamic section */
+    gnu_relro PT_GNU_RELRO FLAGS(4);           /* R: what _start_pie protects */
+    note      PT_NOTE FLAGS(4);                /* R: the build ID */
+    stack     PT_GNU_STACK FLAGS(6);           /* non-executable stack */
 }
 
 SECTIONS
 {
-    . = SIZEOF_HEADERS;
+    /* PT_GNU_RELRO from the file's start (see lightc-pie.ld). */
+    . = DATA_SEGMENT_ALIGN(CONSTANT(MAXPAGESIZE), CONSTANT(COMMONPAGESIZE));
+    . = . + SIZEOF_HEADERS;
 
     /* --gc-sections, KEEP and the build ID as in lightc.ld. */
-    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :text :note
+    .note.gnu.build-id : { KEEP(*(.note.gnu.build-id)) } :relro :note
 
-    /* What -static-pie makes for the dynamic section (see lightc-pie.ld). */
-    .gnu.hash : { *(.gnu.hash) } :text
-    .hash     : { *(.hash) } :text
-    .dynsym   : { *(.dynsym) } :text
-    .dynstr   : { *(.dynstr) } :text
-    .rela.dyn : { *(.rela.*) } :text
-    .relr.dyn : { *(.relr.dyn) } :text
-
-    .text   : { *(.text) *(.text.*) } :text
-    .rodata : { *(.rodata) *(.rodata.*) } :text
+    /* What the relocation writes, and the program then only reads, which
+     * _start_pie then makes read-only (see lightc-pie.ld). Before .data's
+     * .data.*, so they take .data.rel.ro.*. */
+    .data.rel.ro : { *(.data.rel.ro.local .data.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.*) } :relro
+    .dynamic     : { *(.dynamic) } :relro :dynamic
+    .got         : { *(.got) *(.igot) } :relro
+    .got.plt     : { *(.got.plt) *(.igot.plt) } :relro
+    HIDDEN(__lightc_relro_end = DATA_SEGMENT_RELRO_END(0, .));
 
     /* Next max-page in the address space, same offset within the page, as
-     * in lightc.ld. */
+     * before each segment in lightc.ld. */
     . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
 
-    /* What the relocation writes, and the program then only reads: it
-     * stays writable (see lightc-pie.ld). */
-    .data.rel.ro : { *(.data.rel.ro.local .data.rel.ro.local.*) *(.data.rel.ro .data.rel.ro.*) } :data
-    .dynamic     : { *(.dynamic) } :data :dynamic
-    .got         : { *(.got) *(.igot) } :data
-    .got.plt     : { *(.got.plt) *(.igot.plt) } :data
+    /* What -static-pie makes for the dynamic section, only read, with
+     * .rodata (see lightc-pie.ld). */
+    .gnu.hash : { *(.gnu.hash) } :rodata
+    .hash     : { *(.hash) } :rodata
+    .dynsym   : { *(.dynsym) } :rodata
+    .dynstr   : { *(.dynstr) } :rodata
+    .rela.dyn : { *(.rela.*) } :rodata
+    .relr.dyn : { *(.relr.dyn) } :rodata
+    .rodata   : { *(.rodata) *(.rodata.*) } :rodata
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
+
+    .text   : { *(.text) *(.text.*) } :text
+
+    . = ALIGN(CONSTANT(MAXPAGESIZE)) + (. & (CONSTANT(MAXPAGESIZE) - 1));
 
     .data : { *(.data) *(.data.*) } :data
     /* At least one byte, as in lightc.ld. */
@@ -67,6 +83,9 @@ SECTIONS
                        KEEP(*(.ctors)) KEEP(*(.ctors.*)) } :data
     .fini_array    : { KEEP(*(.fini_array)) KEEP(*(.fini_array.*))
                        KEEP(*(.dtors)) KEEP(*(.dtors.*)) } :data
+
+    /* The end of what DATA_SEGMENT_ALIGN started (see lightc-pie.ld). */
+    . = DATA_SEGMENT_END(.);
 
     ASSERT(SIZEOF(.tdata) + SIZEOF(.tbss) == 0,
            "lightc: thread_local is not supported (no PT_TLS); use lc_tls_* instead")

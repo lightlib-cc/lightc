@@ -12,21 +12,33 @@ ldscript_tiny_pie=${libdir}/lightc/lightc-tiny-pie.ld
 # found before the compiler's own include directory in either order of the
 # flags, also under -nostdinc -isystem $(cc -print-file-name=include).
 compatdir=${includedir}/lightc/compat
-# The flags of each kind of program. libs_nopie links a static executable
-# at a fixed address. libs_pie links a static PIE (-static-pie), which the
-# kernel loads at a random base and which enters at _start_pie: that
-# relocates the program before anything else runs and goes on as _start.
-# -e names that entry whatever linker script follows the flags, as
-# lightc-pie.ld says. A static PIE's code is PIE code: cflags_pie, -fPIE,
-# makes it where the compiler does not by default. Cflags give neither
+# The skill: the guide for an AI agent that builds a program on lightc,
+# SKILL.md, with this release's API in reference/. An agent finds it with
+# pkg-config --variable=skilldir lightc, or a project links it into its
+# agent's skills.
+skilldir=${prefix}/share/lightc/skills/lightc
+# The flags of each kind of program. libs_pie links a static PIE
+# (-static-pie), which the kernel loads at a random base and which enters
+# at _start_pie: that relocates the program before anything else runs and
+# goes on as _start. -e names that entry whatever linker script follows
+# the flags, as lightc-pie.ld says. libs_nopie links a static executable
+# at a fixed address, with lightc.ld, for a program that must be one, as
+# a tiny one, whose script ldscript_tiny swaps in. Libs give the default
+# that configure's PIE_DEFAULT chose, libs_pie from 0.2.2: a program
+# linked with them is a static PIE, where 0.2.1's Libs gave libs_nopie and
+# a static PIE was opt-in. A static PIE's code is PIE code, which most
+# distributions' GCC and clang make by default: cflags_pie, -fPIE, makes
+# it with a compiler that does not, added to Cflags: without it a link with
+# Libs fails where the program's code holds an absolute address, as
+# x86_64's non-PIE code does, which a PIE may not. Cflags give neither
 # -fPIE nor -fPIC, so that the one a program gives, as a plugin's -fPIC,
-# holds in either order. Libs give libs_nopie or libs_pie, the default
-# that configure's PIE_DEFAULT chose: libs_nopie in 0.2.1, where a static
-# PIE is opt-in, and libs_pie from the release after. Both link with
-# --gc-sections, which keeps only what the program reaches from its
-# entry: liblightc.a puts each function and each variable in a section of
-# its own, and the linker scripts KEEP what a program needs that nothing
-# refers to, the build ID and the ABI tag's references among them.
+# holds in either order: an -fPIE after a plugin's -fPIC would make its
+# references to its own globals ones that a shared object cannot hold.
+# Both kinds link with --gc-sections, which keeps only what the program
+# reaches from its entry: liblightc.a puts each function and each variable
+# in a section of its own, and the linker scripts KEEP what a program needs
+# that nothing refers to, the build ID and the ABI tag's references among
+# them.
 # Cflags give no stack protector flag, so that a program gets its
 # compiler's default, -fstack-protector-strong on most distributions, or
 # what it asks for: liblightc.a, built with -fstack-protector-strong,

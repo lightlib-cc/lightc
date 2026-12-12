@@ -12,10 +12,23 @@
  * children in new user namespaces, which need no privilege. Where none can
  * be made, as under qemu-user, whose clone refuses the namespace flags, or
  * where AppArmor gives them no capabilities, those tests print SKIP: with
- * the reason that tests/sandbox.h's sandbox_unavailable gives.
+ * the reason that tests/sandbox.h's sandbox_unavailable gives. So does
+ * the test that mounts files of a tmpfs over the caller's uid_map, then a
+ * tmpfs on /proc, in a sandbox, whose files the call refuses as not
+ * procfs's.
  *
  * Run as root, the suite checks what root may do where it differs: map
  * any id, and write a gid map without "deny".
+ *
+ * lc_userns_set_maps_pidfd has the tests of the pid form that map
+ * children, through a pidfd of each, and the checks before any system
+ * call are made of both forms, the pidfd form's at a pidfd of the test's
+ * own process. Its own tests take a pidfd of a child that has been
+ * reaped, fds that are no pidfd, and the read of a pidfd's pid from its
+ * fdinfo, which need no namespace; a child mapped through a /proc of the
+ * pid namespace above the caller's, and files that are not procfs's,
+ * each in a sandbox; and, in the faultinject build, a pidfd_send_signal
+ * that fails, and a step that finds nothing.
  */
 
 #include "test.h"
@@ -23,8 +36,10 @@
 #include <lightc/heap.h>
 #include <lightc/io.h>
 #include <lightc/memory.h>
+#include <lightc/process.h>
 #include <lightc/syscall.h>
 #include <lightc/userns.h>
+#include "../src/proc_internal.h"   /* lc_proc_open_root, lc_proc_pidfd_pid, lc_proc_fdinfo_pid */
 
 #define SCRATCH         "build/test_userns_scratch"
 #define INIT_ARGUMENT   "--as-init"
@@ -46,19 +61,43 @@ static uint32_t caller_uid, caller_gid;
         TEST_REQUIRE(sandbox_caller_ids(&caller_uid, &caller_gid));         \
     } while (0)
 
+/* A pidfd of pid, or -1. */
+static int32_t pidfd_of(int32_t pid) {
+    lc_result r = lc_pidfd_open(pid, 0);
+    return r.error == 0 ? (int32_t)r.value : -1;
+}
+
+/* A pidfd of the test's own process, opened once in each, as each test
+ * runs in a process of its own; -1 where none can be had. */
+static int32_t own_pidfd(void) {
+    static int32_t fd = -1, owner = 0;
+    int32_t self = lc_kernel_get_process_id();
+    if (owner != self) {
+        fd = pidfd_of(self);
+        owner = self;
+    }
+    return fd;
+}
+
 /* lc_userns_set_maps aimed at the suite's own process, which no map can be
- * written for: lightc's checks refuse the maps with LC_ERR_INVAL, or pass
- * them to the kernel, which refuses them with EPERM. Either way nothing is
- * written. */
+ * written for, and lc_userns_set_maps_pidfd aimed at it through a pidfd:
+ * lightc's checks refuse the maps with LC_ERR_INVAL, or pass them to the
+ * kernel, which refuses them with EPERM. Either way nothing is written. */
 #define CHECKS_REFUSE(uids, uid_count, gids, gid_count)                     \
     do {                                                                    \
         lc_result r_ = lc_userns_set_maps(0, uids, uid_count, gids, gid_count, 0); \
+        TEST_ASSERT_EQ(r_.error, LC_ERR_INVAL);                             \
+        TEST_ASSERT_EQ(r_.value, 0);                                        \
+        r_ = lc_userns_set_maps_pidfd(own_pidfd(), uids, uid_count, gids, gid_count, 0); \
         TEST_ASSERT_EQ(r_.error, LC_ERR_INVAL);                             \
         TEST_ASSERT_EQ(r_.value, 0);                                        \
     } while (0)
 #define CHECKS_PASS(uids, uid_count, gids, gid_count)                       \
     do {                                                                    \
         lc_result r_ = lc_userns_set_maps(0, uids, uid_count, gids, gid_count, 0); \
+        TEST_ASSERT_EQ(r_.error, LC_ERR_PERM);                              \
+        TEST_ASSERT_EQ(r_.value, 0);                                        \
+        r_ = lc_userns_set_maps_pidfd(own_pidfd(), uids, uid_count, gids, gid_count, 0); \
         TEST_ASSERT_EQ(r_.error, LC_ERR_PERM);                              \
         TEST_ASSERT_EQ(r_.value, 0);                                        \
     } while (0)
@@ -346,6 +385,146 @@ static void test_userns_refused_maps_write_nothing(void) {
     TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
 }
 
+/* ===== Children mapped by lc_userns_set_maps_pidfd =====
+ *
+ * The tests above, through a pidfd of the child, which the test opens
+ * before it waits for the child, so the pidfd is surely the child's.
+ */
+
+/* As test_userns_child_sees_uid_0: the child sees uid 0 and gid 0, its
+ * maps as written, and setgroups denied; value has a bit for each file;
+ * and the call leaves no fd open. */
+static void test_userns_pidfd_child_sees_uid_0(void) {
+    REQUIRE_NAMESPACES();
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_mapped));
+    int32_t pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    int32_t free_fd = lowest_free_fd();
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, ALL_WRITTEN);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+}
+
+/* As test_userns_maps_itself_with_pid_0: after unshare(CLONE_NEWUSER), a
+ * pidfd of the process itself maps its own namespace. */
+static void test_userns_pidfd_maps_itself(void) {
+    REQUIRE_NAMESPACES();
+    int32_t pidfd = pidfd_of(lc_kernel_get_process_id());
+    TEST_REQUIRE(pidfd >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_unshare(CLONE_NEWUSER), 0);
+    TEST_ASSERT(map_empty("/proc/self/uid_map"));
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, ALL_WRITTEN);
+    child_body_mapped();
+}
+
+/* As test_userns_partial_failure_says_what_was_written: the uid map is
+ * written first, so the full call writes "deny" and the gid map, then
+ * fails with EPERM at the uid map, and value says so; a call with the uid
+ * map alone writes nothing. No call leaves an fd open. */
+static void test_userns_pidfd_partial_failure_says_what_was_written(void) {
+    REQUIRE_NAMESPACES();
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_mapped));
+    int32_t pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    int32_t free_fd = lowest_free_fd();
+
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, uids, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, LC_USERNS_WROTE_UID_MAP);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+
+    r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_ERR_PERM);
+    TEST_ASSERT_EQ(r.value, LC_USERNS_WROTE_SETGROUPS | LC_USERNS_WROTE_GID_MAP);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    TEST_ASSERT(map_is(child_file(&c, "gid_map"), 0, caller_gid, 1));
+    TEST_ASSERT(holds(child_file(&c, "setgroups"), "deny\n"));
+
+    r = lc_userns_set_maps_pidfd(pidfd, uids, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_PERM);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, true), 0);
+}
+
+/* As test_userns_deny_is_a_flag: without the flag setgroups stays
+ * allowed, and an unprivileged caller's gid map is refused with nothing
+ * written, so the same call with the flag maps the child in full. */
+static void test_userns_pidfd_deny_is_a_flag(void) {
+    REQUIRE_NAMESPACES();
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_uid_only));
+    int32_t pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, uids, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, LC_USERNS_WROTE_UID_MAP);
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+
+    TEST_REQUIRE(ns_child_make(&c, sees_uid_0_body));
+    pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, 0);
+    if (caller_uid == 0) {
+        TEST_ASSERT_EQ(r.error, LC_OK);
+        TEST_ASSERT_EQ(r.value, LC_USERNS_WROTE_GID_MAP | LC_USERNS_WROTE_UID_MAP);
+        TEST_ASSERT(holds(child_file(&c, "setgroups"), "allow\n"));
+    } else {
+        TEST_ASSERT_EQ(r.error, LC_ERR_PERM);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT(map_empty(child_file(&c, "uid_map")));
+        TEST_ASSERT(map_empty(child_file(&c, "gid_map")));
+        r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+        TEST_ASSERT_EQ(r.error, LC_OK);
+        TEST_ASSERT_EQ(r.value, ALL_WRITTEN);
+        TEST_ASSERT(holds(child_file(&c, "setgroups"), "deny\n"));
+    }
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+}
+
+/* As test_userns_refused_maps_write_nothing: maps the checks refuse leave
+ * the child as it was, and the right maps then go through. */
+static void test_userns_pidfd_refused_maps_write_nothing(void) {
+    REQUIRE_NAMESPACES();
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_mapped));
+    int32_t pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+    lc_id_range overlap_inside[2] = { { 0, caller_uid, 1 }, { 0, caller_uid + 1, 1 } };
+    lc_id_range overlap_outside[2] = { { 0, caller_gid, 1 }, { 1, caller_gid, 1 } };
+
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, overlap_inside, 2, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(r.value, 0);
+    r = lc_userns_set_maps_pidfd(pidfd, uids, 1, overlap_outside, 2, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT(map_empty(child_file(&c, "uid_map")));
+    TEST_ASSERT(map_empty(child_file(&c, "gid_map")));
+    TEST_ASSERT(holds(child_file(&c, "setgroups"), "allow\n"));
+
+    r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+}
+
 /* ===== The checks, against the kernel =====
  *
  * Each map below, written raw to a new child's uid_map in one write, gets
@@ -439,6 +618,8 @@ static void test_userns_checks_agree_with_the_kernel(void) {
         if (fd >= 0) lc_kernel_close_file((int32_t)fd);
         TEST_ASSERT_EQ(ns_child_finish(&c, false), CHILD_NOT_STARTED << 8);
         lc_result lightc = lc_userns_set_maps(0, ranges, count, NULL, 0, 0);
+        lc_result by_pidfd = lc_userns_set_maps_pidfd(own_pidfd(), ranges, count, NULL, 0, 0);
+        TEST_ASSERT_EQ(by_pidfd.error, lightc.error);
 
         bool kernel_refuses = kernel == -LC_ERR_INVAL, lightc_refuses = lightc.error == LC_ERR_INVAL;
         bool agree = kernel_takes_4096 ? !kernel_refuses && lightc_refuses : kernel_refuses == lightc_refuses;
@@ -584,6 +765,153 @@ static void test_userns_flags_and_pid(void) {
     TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
 }
 
+/* ===== The pidfd: a process that is gone, and an fd that is none =====
+ *
+ * These need no namespace: a call that finds no process, or no pidfd,
+ * writes nothing to anyone, and the maps it is given never reach the
+ * kernel.
+ */
+
+/* A child that has exited and been reaped, through its pidfd or by its
+ * pid: LC_ERR_SRCH, value 0, and no fd left open, whatever the maps. */
+static void test_userns_pidfd_of_a_reaped_child(void) {
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    for (int by_pid = 0; by_pid < 2; by_pid++) {
+        lc_sysret pid = lc_kernel_fork();
+        if (pid == 0) lc_kernel_exit(0);
+        TEST_REQUIRE(pid > 0);
+        int32_t pidfd = pidfd_of((int32_t)pid);
+        TEST_REQUIRE(pidfd >= 0);
+        lc_wait_status s;
+        if (by_pid) TEST_REQUIRE_OK(lc_process_wait_pid((int32_t)pid, 0, &s));
+        else TEST_REQUIRE_OK(lc_process_wait(pidfd, 0, &s));
+        int32_t free_fd = lowest_free_fd();
+        lc_result r = lc_userns_set_maps_pidfd(pidfd, one, 1, one, 1, LC_USERNS_DENY_SETGROUPS);
+        TEST_ASSERT_EQ(r.error, LC_ERR_SRCH);
+        TEST_ASSERT_EQ(r.value, 0);
+        r = lc_userns_set_maps_pidfd(pidfd, one, 1, NULL, 0, 0);
+        TEST_ASSERT_EQ(r.error, LC_ERR_SRCH);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+        lc_kernel_close_file(pidfd);
+    }
+}
+
+/* The checks of the maps and flags come before the pidfd's, and then a
+ * pidfd below 0, an fd that is not open, one of /dev/null and one of a
+ * /proc/<pid> directory, which pidfd_send_signal takes as a process but
+ * whose fdinfo has no pid, each give LC_ERR_BADF, with value 0 and no fd
+ * left open. */
+static void test_userns_pidfd_needs_a_pidfd(void) {
+    lc_id_range one[1] = { { 0, 100000, 1 } }, zero[1] = { { 0, 100000, 0 } };
+    static const int32_t bad_flags[] = { 0x2, 0x4, 0x100, (int32_t)0x80000000u, -1 };
+    for (size_t i = 0; i < sizeof bad_flags / sizeof bad_flags[0]; i++) {
+        lc_result r = lc_userns_set_maps_pidfd(own_pidfd(), one, 1, one, 1, bad_flags[i]);
+        TEST_ASSERT_EQ(r.error, LC_ERR_INVAL);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT_EQ(lc_userns_set_maps_pidfd(-1, one, 1, NULL, 0, bad_flags[i]).error, LC_ERR_INVAL);
+    }
+    TEST_ASSERT_EQ(lc_userns_set_maps_pidfd(-1, zero, 1, NULL, 0, 0).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_userns_set_maps_pidfd(-1, NULL, 0, NULL, 0, 0).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_userns_set_maps_pidfd(-1, NULL, 0, NULL, 0, LC_USERNS_DENY_SETGROUPS).error,
+                   LC_ERR_INVAL);
+
+    lc_sysret devnull = lc_kernel_open_file("/dev/null", O_RDWR | O_CLOEXEC, 0);
+    lc_sysret directory = lc_kernel_open_file("/proc/self", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(devnull >= 0);
+    TEST_REQUIRE(directory >= 0);
+    int32_t free_fd = lowest_free_fd();     /* not open */
+    const int32_t fds[] = { -1, INT32_MIN, free_fd, INT32_MAX, (int32_t)devnull, (int32_t)directory };
+    for (size_t i = 0; i < sizeof fds / sizeof fds[0]; i++) {
+        lc_result r = lc_userns_set_maps_pidfd(fds[i], one, 1, one, 1, LC_USERNS_DENY_SETGROUPS);
+        if (r.error != LC_ERR_BADF) {
+            _test_fail_start(__FILE__, __LINE__, "an fd that is no pidfd");
+            _test_print_text(": fd ");
+            lc_print_signed(TEST_FD, fds[i]);
+            _test_print_text(" gave ");
+            _test_print_text(lc_error_name(r.error));
+            lc_print_newline(TEST_FD);
+        }
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    }
+    lc_kernel_close_file((int32_t)directory);
+    lc_kernel_close_file((int32_t)devnull);
+}
+
+/* The pid of a pidfd's process, from the "Pid:" line of its fdinfo: the
+ * parse of src/proc_internal.h on texts as the kernel writes them and on
+ * others, then its read of the kernel's: the test's own pid through a
+ * pidfd of itself, LC_ERR_SRCH for a child that has been reaped,
+ * LC_ERR_BADF for /dev/null, and LC_ERR_BADMSG for a buffer too short to
+ * hold the line. */
+static void test_userns_pidfd_pid_from_fdinfo(void) {
+    static const struct {
+        const char *text;
+        int32_t     error;
+        int64_t     value;
+    } cases[] = {
+        { "pos:\t0\nflags:\t02000002\nmnt_id:\t15\nino:\t1057\nPid:\t1234\nNSpid:\t1234\n", 0, 1234 },
+        { "pos:\t0\nflags:\t02000002\nmnt_id:\t15\nPid:\t-1\nNSpid:\t-1\n", 0, -1 },
+        { "Pid:\t0\nNSpid:\t0\n", 0, 0 },
+        { "Pid:\t2147483647\n", 0, 2147483647 },
+        { "Pid: 7\n", 0, 7 },
+        { "pos:\t0\nflags:\t0100000\nmnt_id:\t26\nino:\t5\n", LC_ERR_BADF, 0 },
+        { "NSpid:\t5\n", LC_ERR_BADF, 0 },
+        { "lock:\tPid:\t5\n", LC_ERR_BADF, 0 },
+        { "", LC_ERR_BADF, 0 },
+        { "Pid:\t12", LC_ERR_BADMSG, 0 },
+        { "Pid:\t2147483648\n", LC_ERR_BADMSG, 0 },
+        { "Pid:\t-2\n", LC_ERR_BADMSG, 0 },
+        { "Pid:\t-0\n", LC_ERR_BADMSG, 0 },
+        { "Pid:\t+5\n", LC_ERR_BADMSG, 0 },
+        { "Pid:\t05\n", LC_ERR_BADMSG, 0 },
+        { "Pid:\t\n", LC_ERR_BADMSG, 0 },
+        { "Pid:\t1 2\n", LC_ERR_BADMSG, 0 },
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        lc_result r = lc_proc_fdinfo_pid(cases[i].text, lc_string_length(cases[i].text));
+        if (r.error != cases[i].error || r.value != cases[i].value) {
+            _test_fail_start(__FILE__, __LINE__, "lc_proc_fdinfo_pid of case ");
+            lc_print_signed(TEST_FD, (int64_t)i);
+            _test_print_text(" gave ");
+            _test_print_text(lc_error_name(r.error));
+            _test_print_text(", ");
+            lc_print_signed(TEST_FD, r.value);
+            lc_print_newline(TEST_FD);
+        }
+    }
+    /* Read as 7 bytes, without its '\n', the line may go on. */
+    TEST_ASSERT_EQ(lc_proc_fdinfo_pid("Pid:\t12\n", 7).error, LC_ERR_BADMSG);
+
+    lc_sysret proc = lc_proc_open_root();
+    TEST_REQUIRE(proc >= 0);
+    char buf[256];
+    int32_t self = pidfd_of(lc_kernel_get_process_id());
+    TEST_REQUIRE(self >= 0);
+    TEST_ASSERT_EQ(lc_proc_pidfd_pid((int32_t)proc, self, buf, sizeof buf),
+                   (lc_sysret)lc_kernel_get_process_id());
+    TEST_ASSERT_EQ(lc_proc_pidfd_pid((int32_t)proc, self, buf, 8), -(lc_sysret)LC_ERR_BADMSG);
+
+    lc_sysret pid = lc_kernel_fork();
+    if (pid == 0) lc_kernel_exit(0);
+    TEST_REQUIRE(pid > 0);
+    int32_t child = pidfd_of((int32_t)pid);
+    TEST_REQUIRE(child >= 0);
+    TEST_ASSERT_EQ(lc_proc_pidfd_pid((int32_t)proc, child, buf, sizeof buf), pid);
+    lc_wait_status s;
+    TEST_REQUIRE_OK(lc_process_wait(child, 0, &s));
+    TEST_ASSERT_EQ(lc_proc_pidfd_pid((int32_t)proc, child, buf, sizeof buf), -(lc_sysret)LC_ERR_SRCH);
+
+    lc_sysret devnull = lc_kernel_open_file("/dev/null", O_RDONLY | O_CLOEXEC, 0);
+    TEST_REQUIRE(devnull >= 0);
+    TEST_ASSERT_EQ(lc_proc_pidfd_pid((int32_t)proc, (int32_t)devnull, buf, sizeof buf), -(lc_sysret)LC_ERR_BADF);
+    lc_kernel_close_file((int32_t)devnull);
+    lc_kernel_close_file(child);
+    lc_kernel_close_file(self);
+    lc_kernel_close_file((int32_t)proc);
+}
+
 /* ===== The rootless fixture =====
  *
  * tests/sandbox.h maps its child with lc_userns_set_maps. Its body mounts
@@ -643,19 +971,191 @@ static void test_userns_fixture_runs_init_in_tmpfs_root(void) {
     SANDBOX_RUN(init_body, NULL, SANDBOX_DENY_SETGROUPS);
 }
 
+/* ===== A /proc that is not procfs ===== */
+
+/* The lowest fd not open, where /proc is not procfs's. */
+static int32_t lowest_free_fd_by_root(void) {
+    lc_sysret fd = lc_kernel_open_file("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0);
+    if (fd >= 0) lc_kernel_close_file((int32_t)fd);
+    return (int32_t)fd;
+}
+
+/* Whether path is a file of no byte. */
+static bool is_empty(const char *path) {
+    char buf[8];
+    return read_text(path, buf, sizeof buf) == 0;
+}
+
+/* Make path an empty regular file. */
+static bool make_empty(const char *path) {
+    lc_sysret fd = lc_kernel_open_file(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) return false;
+    lc_kernel_close_file((int32_t)fd);
+    return true;
+}
+
+static void files_not_of_procfs_body(void *arg) {
+    (void)arg;
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    int32_t free_fd = lowest_free_fd_by_root();
+
+    /* 1. Over the uid_map of the procfs at /proc, which the sandbox shares
+     * with its parent: an empty regular file of a tmpfs takes no write.
+     * Then a FIFO: with no reader its open gives ENXIO at once, rather
+     * than wait for one; with a reader it is opened, and refused, so the
+     * reader gets no byte. */
+    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/tmp", "tmpfs", 0, NULL), 0);
+    TEST_REQUIRE(make_empty("/tmp/uid_map"));
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(AT_FDCWD, "/tmp/fifo", S_IFIFO | 0600, 0), 0);
+    TEST_REQUIRE_EQ(lc_kernel_mount("/tmp/uid_map", "/proc/self/uid_map", NULL, MS_BIND, NULL), 0);
+    lc_result r = lc_userns_set_maps(0, one, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT(is_empty("/tmp/uid_map"));
+    TEST_ASSERT_EQ(lowest_free_fd_by_root(), free_fd);
+    TEST_REQUIRE_EQ(lc_kernel_mount("/tmp/fifo", "/proc/self/uid_map", NULL, MS_BIND, NULL), 0);
+    r = lc_userns_set_maps(0, one, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NXIO);
+    TEST_ASSERT_EQ(r.value, 0);
+    lc_sysret reader = lc_kernel_open_file("/tmp/fifo", O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    TEST_REQUIRE(reader >= 0);
+    r = lc_userns_set_maps(0, one, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+    TEST_ASSERT_EQ(r.value, 0);
+    char c;
+    TEST_ASSERT(lc_kernel_read_bytes((int32_t)reader, &c, 1) <= 0);
+    lc_kernel_close_file((int32_t)reader);
+    TEST_ASSERT_EQ(lowest_free_fd_by_root(), free_fd);
+
+    /* 2. A tmpfs on /proc, whose setgroups, gid_map and uid_map are empty
+     * regular files. */
+    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/proc", "tmpfs", 0, NULL), 0);
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, "/proc/self", 0755), 0);
+    TEST_REQUIRE(make_empty("/proc/self/setgroups"));
+    TEST_REQUIRE(make_empty("/proc/self/gid_map"));
+    TEST_REQUIRE(make_empty("/proc/self/uid_map"));
+    r = lc_userns_set_maps(0, one, 1, one, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+    TEST_ASSERT_EQ(r.value, 0);
+    r = lc_userns_set_maps(0, one, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT(is_empty("/proc/self/setgroups"));
+    TEST_ASSERT(is_empty("/proc/self/gid_map"));
+    TEST_ASSERT(is_empty("/proc/self/uid_map"));
+    TEST_ASSERT_EQ(lowest_free_fd_by_root(), free_fd);
+}
+
+/* In a sandbox of tests/sandbox.h, which shares the procfs at /proc with
+ * its parent: first an empty regular file of a tmpfs, then a FIFO, is
+ * mounted over /proc/self/uid_map; then a tmpfs goes on /proc, as a
+ * container's root holds before procfs is mounted on it, with
+ * /proc/self/setgroups, gid_map and uid_map empty regular files, which
+ * take any write and make no map. The call refuses each file that is not
+ * procfs's with LC_ERR_NOENT, as it does a /proc that is not mounted:
+ * value 0, every file still empty, no fd left open, and the open of the
+ * FIFO with no reader gives LC_ERR_NXIO at once. */
+static void test_userns_files_not_of_procfs_are_refused(void) {
+    SANDBOX_RUN(files_not_of_procfs_body, NULL, SANDBOX_DENY_SETGROUPS);
+}
+
+/* ===== lc_userns_set_maps_pidfd in a sandbox ===== */
+
+static void pidfd_files_not_of_procfs_body(void *arg) {
+    (void)arg;
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    int32_t pidfd = pidfd_of(lc_kernel_get_process_id());
+    TEST_REQUIRE(pidfd >= 0);
+    int32_t free_fd = lowest_free_fd_by_root();
+
+    /* 1. Over the uid_map of the procfs at /proc, which the sandbox shares
+     * with its parent, reached through the directory of the process's
+     * pid there. */
+    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/tmp", "tmpfs", 0, NULL), 0);
+    TEST_REQUIRE(make_empty("/tmp/uid_map"));
+    TEST_REQUIRE_EQ(lc_kernel_mount("/tmp/uid_map", "/proc/self/uid_map", NULL, MS_BIND, NULL), 0);
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, one, 1, NULL, 0, 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT(is_empty("/tmp/uid_map"));
+    TEST_ASSERT_EQ(lowest_free_fd_by_root(), free_fd);
+
+    /* 2. A tmpfs on /proc, whose self/setgroups, gid_map and uid_map are
+     * empty regular files. */
+    TEST_REQUIRE_EQ(lc_kernel_mount("none", "/proc", "tmpfs", 0, NULL), 0);
+    TEST_REQUIRE_EQ(lc_kernel_mkdirat(AT_FDCWD, "/proc/self", 0755), 0);
+    TEST_REQUIRE(make_empty("/proc/self/setgroups"));
+    TEST_REQUIRE(make_empty("/proc/self/gid_map"));
+    TEST_REQUIRE(make_empty("/proc/self/uid_map"));
+    r = lc_userns_set_maps_pidfd(pidfd, one, 1, one, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT(is_empty("/proc/self/setgroups"));
+    TEST_ASSERT(is_empty("/proc/self/gid_map"));
+    TEST_ASSERT(is_empty("/proc/self/uid_map"));
+    TEST_ASSERT_EQ(lowest_free_fd_by_root(), free_fd);
+    lc_kernel_close_file(pidfd);
+}
+
+/* As test_userns_files_not_of_procfs_are_refused, through a pidfd of the
+ * sandbox's own process: a regular file of a tmpfs mounted over its
+ * uid_map, then a tmpfs on /proc. The call refuses each with
+ * LC_ERR_NOENT, value 0, every file still empty and no fd left open. */
+static void test_userns_pidfd_files_not_of_procfs_are_refused(void) {
+    SANDBOX_RUN(pidfd_files_not_of_procfs_body, NULL, SANDBOX_DENY_SETGROUPS);
+}
+
+/* What a child mapped with uid 0 and gid 0 of the sandbox sees. */
+static void child_body_mapped_to_0(void) {
+    sees_uid_0_body();
+    TEST_ASSERT(map_is("/proc/self/uid_map", 0, 0, 1));
+    TEST_ASSERT(map_is("/proc/self/gid_map", 0, 0, 1));
+    TEST_ASSERT(holds("/proc/self/setgroups", "deny\n"));
+}
+
+static void parents_proc_body(void *arg) {
+    (void)arg;
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_mapped_to_0));
+    int32_t pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    char buf[256];
+    lc_sysret proc = lc_proc_open_root();
+    TEST_REQUIRE(proc >= 0);
+    lc_sysret pid_there = lc_proc_pidfd_pid((int32_t)proc, pidfd, buf, sizeof buf);
+    lc_kernel_close_file((int32_t)proc);
+    TEST_ASSERT(pid_there > 0);
+
+    lc_id_range one[1] = { { 0, 0, 1 } };
+    lc_result r = lc_userns_set_maps_pidfd(pidfd, one, 1, one, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, ALL_WRITTEN);
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+}
+
+/* In a sandbox, pid 1 of a pid namespace of its own, whose /proc is still
+ * the parent's procfs: the pid its clone gives a child in a new user
+ * namespace is not the one that procfs names it by, and the pidfd form
+ * reads that one from the pidfd's fdinfo, so it maps the child, which
+ * sees uid 0 and gid 0 of the sandbox. */
+static void test_userns_pidfd_finds_a_child_through_a_parents_proc(void) {
+    SANDBOX_RUN(parents_proc_body, NULL, SANDBOX_DENY_SETGROUPS);
+}
+
 /* ===== Fault injection ===== */
 
 #ifdef LC_FAULTINJECT
 #include <lightc/fault.h>
 
 /* Every file is opened before any is written: an open that fails, here
- * the second of two, gives its error, with no write made and no fd left
- * open. */
+ * the third, of uid_map, after those of /proc and gid_map, gives its
+ * error, with no write made and no fd left open. */
 static void test_userns_opens_every_file_before_writing(void) {
     lc_id_range one[1] = { { 0, 100000, 1 } };
     int32_t free_fd = lowest_free_fd();
     lc_fault_reset();
-    lc_fault_rule open_rule = { .nr = SYS_openat, .nth = 2, .count = 1, .error = LC_ERR_MFILE };
+    lc_fault_rule open_rule = { .nr = SYS_openat, .nth = 3, .count = 1, .error = LC_ERR_MFILE };
     lc_fault_rule write_rule = { .nr = SYS_write, .nth = 1, .count = 0, .error = LC_ERR_IO };
     lc_result open_id = lc_fault_arm(&open_rule), write_id = lc_fault_arm(&write_rule);
     lc_result r = lc_userns_set_maps(0, one, 1, one, 1, 0);
@@ -667,6 +1167,169 @@ static void test_userns_opens_every_file_before_writing(void) {
     TEST_ASSERT_EQ(opens, 1u);
     TEST_ASSERT_EQ(writes, 0u);
     TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+}
+
+/* Where a check cannot be made, as under a seccomp filter that refuses
+ * fstatfs, nothing is written: the call gives fstatfs's error, with value
+ * 0, no write made and no fd left open. Aimed at the suite's own process,
+ * the first check, of /proc, fails; aimed at a child in a new user
+ * namespace, where the test can make one, the check of /proc and then of
+ * each file in turn fails, and the child keeps no map and setgroups
+ * allowed, until a call with no rule maps it. */
+static void test_userns_where_fstatfs_fails_nothing_is_written(void) {
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    int32_t free_fd = lowest_free_fd();
+    lc_fault_reset();
+    lc_fault_rule fstatfs_rule = { .nr = SYS_fstatfs, .nth = 1, .count = 0, .error = LC_ERR_NOSYS };
+    lc_fault_rule write_rule = { .nr = SYS_write, .nth = 1, .count = 0, .error = LC_ERR_IO };
+    lc_result fstatfs_id = lc_fault_arm(&fstatfs_rule), write_id = lc_fault_arm(&write_rule);
+    lc_result r = lc_userns_set_maps(0, one, 1, one, 1, 0);
+    uint64_t checks = lc_fault_hits(fstatfs_id.value), writes = lc_fault_hits(write_id.value);
+    lc_fault_reset();
+    TEST_REQUIRE(fstatfs_id.error == 0 && write_id.error == 0);
+    TEST_ASSERT_EQ(r.error, LC_ERR_NOSYS);
+    TEST_ASSERT_EQ(r.value, 0);
+    TEST_ASSERT_EQ(checks, 1u);
+    TEST_ASSERT_EQ(writes, 0u);
+    TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+
+    REQUIRE_NAMESPACES();
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_mapped));
+    for (uint32_t nth = 1; nth <= 4; nth++) {
+        lc_fault_reset();
+        lc_fault_rule one_check = { .nr = SYS_fstatfs, .nth = nth, .count = 1, .error = LC_ERR_PERM };
+        lc_result id = lc_fault_arm(&one_check);
+        r = lc_userns_set_maps(c.pid, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+        uint64_t hits = lc_fault_hits(id.value);
+        lc_fault_reset();
+        TEST_ASSERT(id.error == 0 && hits == 1u);
+        TEST_ASSERT_EQ(r.error, LC_ERR_PERM);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT(map_empty(child_file(&c, "uid_map")));
+        TEST_ASSERT(map_empty(child_file(&c, "gid_map")));
+        TEST_ASSERT(holds(child_file(&c, "setgroups"), "allow\n"));
+        TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    }
+    r = lc_userns_set_maps(c.pid, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, ALL_WRITTEN);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+}
+
+/* Where pidfd_send_signal fails, as under a seccomp filter that refuses
+ * it, nothing is written: the call gives that error, with value 0, no
+ * write made, no file of the target opened and no fd left open, at its
+ * first check, before /proc is opened, and at its second, with /proc, the
+ * fdinfo and the process's directory opened before it. ESRCH at the second
+ * stands for a process reaped once its directory was open. Aimed at the
+ * suite's own process, then, where the test can make one, at a child in a
+ * new user namespace, which keeps no map and setgroups allowed, until a
+ * call with no rule maps it. */
+static void test_userns_pidfd_where_pidfd_send_signal_fails_nothing_is_written(void) {
+    static const struct {
+        uint32_t nth, count;     /* of pidfd_send_signal */
+        int32_t  error;
+        uint32_t opens;          /* the opens made before it */
+    } rules[] = {
+        { 1, 0, LC_ERR_NOSYS, 0 },
+        { 1, 0, LC_ERR_PERM, 0 },
+        { 2, 1, LC_ERR_PERM, 3 },
+        { 2, 1, LC_ERR_SRCH, 3 },
+    };
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    int32_t self = own_pidfd();
+    TEST_REQUIRE(self >= 0);
+    int32_t free_fd = lowest_free_fd();
+    for (size_t i = 0; i < sizeof rules / sizeof rules[0]; i++) {
+        lc_fault_reset();
+        lc_fault_rule signal_rule = { .nr = SYS_pidfd_send_signal, .nth = rules[i].nth,
+                                      .count = rules[i].count, .error = rules[i].error };
+        lc_fault_rule open_rule = { .nr = SYS_openat, .nth = rules[i].opens + 1, .count = 0, .error = LC_ERR_MFILE };
+        lc_fault_rule write_rule = { .nr = SYS_write, .nth = 1, .count = 0, .error = LC_ERR_IO };
+        lc_result signal_id = lc_fault_arm(&signal_rule), open_id = lc_fault_arm(&open_rule);
+        lc_result write_id = lc_fault_arm(&write_rule);
+        lc_result r = lc_userns_set_maps_pidfd(self, one, 1, one, 1, 0);
+        uint64_t signals = lc_fault_hits(signal_id.value), later_opens = lc_fault_hits(open_id.value);
+        uint64_t writes = lc_fault_hits(write_id.value);
+        lc_fault_reset();
+        TEST_REQUIRE(signal_id.error == 0 && open_id.error == 0 && write_id.error == 0);
+        TEST_ASSERT_EQ(r.error, rules[i].error);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT_EQ(signals, 1u);
+        TEST_ASSERT_EQ(later_opens, 0u);
+        TEST_ASSERT_EQ(writes, 0u);
+        TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    }
+
+    REQUIRE_NAMESPACES();
+    lc_id_range uids[1] = { { 0, caller_uid, 1 } }, gids[1] = { { 0, caller_gid, 1 } };
+    ns_child c;
+    TEST_REQUIRE(ns_child_make(&c, child_body_mapped));
+    int32_t pidfd = pidfd_of(c.pid);
+    TEST_REQUIRE(pidfd >= 0);
+    free_fd = lowest_free_fd();
+    lc_result r;
+    for (uint32_t nth = 1; nth <= 2; nth++) {
+        lc_fault_reset();
+        lc_fault_rule one_check = { .nr = SYS_pidfd_send_signal, .nth = nth, .count = 1, .error = LC_ERR_PERM };
+        lc_result id = lc_fault_arm(&one_check);
+        r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+        uint64_t hits = lc_fault_hits(id.value);
+        lc_fault_reset();
+        TEST_ASSERT(id.error == 0 && hits == 1u);
+        TEST_ASSERT_EQ(r.error, LC_ERR_PERM);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT(map_empty(child_file(&c, "uid_map")));
+        TEST_ASSERT(map_empty(child_file(&c, "gid_map")));
+        TEST_ASSERT(holds(child_file(&c, "setgroups"), "allow\n"));
+        TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+    }
+    r = lc_userns_set_maps_pidfd(pidfd, uids, 1, gids, 1, LC_USERNS_DENY_SETGROUPS);
+    TEST_ASSERT_EQ(r.error, LC_OK);
+    TEST_ASSERT_EQ(r.value, ALL_WRITTEN);
+    lc_kernel_close_file(pidfd);
+    TEST_ASSERT_EQ(ns_child_finish(&c, r.error == LC_OK), 0);
+}
+
+/* A step after the first check that finds nothing, ENOENT, as the open of
+ * a file of the directory gives once its process is reaped, makes the call
+ * ask the pidfd again: LC_ERR_SRCH where the process is gone by then, and
+ * LC_ERR_NOENT where it is there, or the second asking fails otherwise.
+ * Here the open of the fdinfo, of the directory or of the gid map, the
+ * second, third or fourth open, fails with ENOENT, and the asking, the
+ * second pidfd_send_signal or, after the check, the third, answers ESRCH
+ * or EPERM, or is made. Each call writes nothing, with value 0, and leaves
+ * no fd open. */
+static void test_userns_pidfd_a_step_that_finds_nothing_asks_again(void) {
+    static const int32_t answers[] = { 0, LC_ERR_PERM, LC_ERR_SRCH };
+    lc_id_range one[1] = { { 0, 100000, 1 } };
+    int32_t self = own_pidfd();
+    TEST_REQUIRE(self >= 0);
+    int32_t free_fd = lowest_free_fd();
+    for (uint32_t open_nth = 2; open_nth <= 4; open_nth++) {
+        for (size_t i = 0; i < sizeof answers / sizeof answers[0]; i++) {
+            lc_fault_reset();
+            lc_fault_rule open_rule = { .nr = SYS_openat, .nth = open_nth, .count = 1, .error = LC_ERR_NOENT };
+            lc_fault_rule ask_rule = { .nr = SYS_pidfd_send_signal, .nth = open_nth == 4 ? 3 : 2,
+                                       .count = 1, .error = answers[i] };
+            lc_fault_rule write_rule = { .nr = SYS_write, .nth = 1, .count = 0, .error = LC_ERR_IO };
+            lc_result open_id = lc_fault_arm(&open_rule), write_id = lc_fault_arm(&write_rule);
+            lc_result ask_id = answers[i] != 0 ? lc_fault_arm(&ask_rule) : lc_ok(-1);
+            lc_result r = lc_userns_set_maps_pidfd(self, one, 1, one, 1, 0);
+            uint64_t opens = lc_fault_hits(open_id.value), writes = lc_fault_hits(write_id.value);
+            uint64_t asks = answers[i] != 0 ? lc_fault_hits(ask_id.value) : 1u;
+            lc_fault_reset();
+            TEST_REQUIRE(open_id.error == 0 && write_id.error == 0 && ask_id.error == 0);
+            TEST_ASSERT_EQ(r.error, answers[i] == LC_ERR_SRCH ? LC_ERR_SRCH : LC_ERR_NOENT);
+            TEST_ASSERT_EQ(r.value, 0);
+            TEST_ASSERT_EQ(opens, 1u);
+            TEST_ASSERT_EQ(asks, 1u);
+            TEST_ASSERT_EQ(writes, 0u);
+            TEST_ASSERT_EQ(lowest_free_fd(), free_fd);
+        }
+    }
 }
 #endif
 
@@ -696,8 +1359,25 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_userns_text_limit);
     TEST_RUN(test_userns_flags_and_pid);
     TEST_RUN(test_userns_fixture_runs_init_in_tmpfs_root);
+    TEST_RUN(test_userns_files_not_of_procfs_are_refused);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_userns_opens_every_file_before_writing);
+    TEST_RUN(test_userns_where_fstatfs_fails_nothing_is_written);
+#endif
+
+    TEST_RUN(test_userns_pidfd_child_sees_uid_0);
+    TEST_RUN(test_userns_pidfd_maps_itself);
+    TEST_RUN(test_userns_pidfd_partial_failure_says_what_was_written);
+    TEST_RUN(test_userns_pidfd_deny_is_a_flag);
+    TEST_RUN(test_userns_pidfd_refused_maps_write_nothing);
+    TEST_RUN(test_userns_pidfd_of_a_reaped_child);
+    TEST_RUN(test_userns_pidfd_needs_a_pidfd);
+    TEST_RUN(test_userns_pidfd_pid_from_fdinfo);
+    TEST_RUN(test_userns_pidfd_files_not_of_procfs_are_refused);
+    TEST_RUN(test_userns_pidfd_finds_a_child_through_a_parents_proc);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_userns_pidfd_where_pidfd_send_signal_fails_nothing_is_written);
+    TEST_RUN(test_userns_pidfd_a_step_that_finds_nothing_asks_again);
 #endif
 
     (void)lc_kernel_unlinkat(AT_FDCWD, SCRATCH, AT_REMOVEDIR);

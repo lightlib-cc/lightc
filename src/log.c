@@ -3,6 +3,7 @@
 #include <lightc/string.h>
 #include <lightc/format.h>
 #include "kernel.h"          /* struct iovec */
+#include "io_internal.h"     /* lc_io_open_regular */
 
 /* Global state */
 static lc_log_level  log_min_level = LC_LOG_DEBUG;
@@ -24,10 +25,28 @@ static const char *level_tags[] = {
 
 static const size_t level_tag_lens[] = { 7, 7, 7, 7 };
 
+_Static_assert(sizeof level_tags / sizeof level_tags[0] == LC_LOG_ERROR + 1 &&
+               sizeof level_tag_lens / sizeof level_tag_lens[0] == LC_LOG_ERROR + 1,
+               "a tag for each level, from LC_LOG_DEBUG, 0, to LC_LOG_ERROR");
+
+/*
+ * The level, taken as LC_LOG_ERROR above it and as LC_LOG_DEBUG below it,
+ * so that it indexes the level tables within their ends, and no message
+ * is lost. It is read as an int: the enum's type is unsigned with GCC
+ * and clang, so (lc_log_level)-1 would otherwise count as above
+ * LC_LOG_ERROR, not below LC_LOG_DEBUG.
+ */
+static lc_log_level clamp_level(lc_log_level level) {
+    int32_t value = (int32_t)level;
+    if (value > (int32_t)LC_LOG_ERROR) return LC_LOG_ERROR;
+    if (value < (int32_t)LC_LOG_DEBUG) return LC_LOG_DEBUG;
+    return level;
+}
+
 /* --- Configuration --- */
 
 void lc_log_set_level(lc_log_level min_level) {
-    log_min_level = min_level;
+    log_min_level = clamp_level(min_level);
 }
 
 void lc_log_set_output(int32_t fd) {
@@ -39,7 +58,7 @@ void lc_log_set_format(lc_log_format format) {
 }
 
 bool lc_log_is_enabled(lc_log_level level) {
-    return level >= log_min_level;
+    return clamp_level(level) >= log_min_level;
 }
 
 /*
@@ -61,10 +80,26 @@ lc_result lc_log_reopen(const char *path) {
     if (fd_flags < 0) return lc_result_from_sysret(fd_flags);
     int32_t keep = (fd_flags & FD_CLOEXEC) ? O_CLOEXEC : 0;
 
-    lc_sysret opened = lc_kernel_open_file(path,
-        O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOCTTY, 0600);
+    /* A regular file, or the open's error, or the refusal of what it
+     * found, before the log fd is touched: with O_NOFOLLOW, a symlink at
+     * the end of path is refused, and the open adds O_NONBLOCK, so that a
+     * FIFO no reader holds is refused at once rather than waited for, and
+     * O_NOCTTY and O_CLOEXEC. */
+    lc_sysret opened = lc_io_open_regular(AT_FDCWD, path,
+        O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0600, NULL);
     if (opened < 0) return lc_result_from_sysret(opened);
     int32_t new_fd = (int32_t)opened;
+
+    /* The file is the log's from here on, so it is left as one opened
+     * without O_NONBLOCK: a status flag of the open file, which dup3
+     * shares with the log fd. The other flags, O_APPEND among them, are
+     * kept. */
+    lc_sysret status = lc_kernel_fcntl(new_fd, F_GETFL, 0);
+    if (status >= 0) status = lc_kernel_fcntl(new_fd, F_SETFL, (uint64_t)(status & ~(lc_sysret)O_NONBLOCK));
+    if (status < 0) {
+        (void)lc_kernel_close_file(new_fd);
+        return lc_result_from_sysret(status);
+    }
 
     if (new_fd == fd) {
         /* The log fd was closed after the check and the open took its
@@ -85,6 +120,10 @@ static const char *level_names[] = {
 
 static const size_t level_name_lens[] = { 5, 4, 4, 5 };
 
+_Static_assert(sizeof level_names / sizeof level_names[0] == LC_LOG_ERROR + 1 &&
+               sizeof level_name_lens / sizeof level_name_lens[0] == LC_LOG_ERROR + 1,
+               "a name for each level, from LC_LOG_DEBUG, 0, to LC_LOG_ERROR");
+
 /*
  * Build the log prefix into a buffer:
  *   [LEVEL tid:NNNN]
@@ -100,57 +139,128 @@ static size_t build_prefix(char *buf, size_t buf_size, lc_log_level level) {
     return lc_format_length(&fmt);
 }
 
+/* --- UTF-8, as both formats walk a message --- */
+
 /*
- * A message cut before msg[i] must not end on part of a UTF-8 sequence:
- * when msg[i] continues one, the number of bytes of it before i, at most
- * three continuation bytes and their lead byte, else 0. Both formats copy
- * bytes from 0x80 up one for one, so those are the last bytes the line
- * holds, and the caller takes them back off.
+ * The size of the UTF-8 sequence that the length bytes at s start with,
+ * 1 to 4, when it is well formed as RFC 3629 has it, which is the Unicode
+ * standard's table of well-formed sequences (table 3-7):
+ *
+ *   00-7F                     C2-DF 80-BF
+ *   E0 A0-BF 80-BF            E1-EC 80-BF 80-BF
+ *   ED 80-9F 80-BF            EE-EF 80-BF 80-BF
+ *   F0 90-BF 80-BF 80-BF      F1-F3 80-BF 80-BF 80-BF
+ *   F4 80-8F 80-BF 80-BF
+ *
+ * Else 0: for a continuation byte with no lead, C0, C1 or F5 to FF; for a
+ * lead whose sequence would be an overlong form, a surrogate (U+D800 to
+ * U+DFFF) or past U+10FFFF, which the second byte's range rules out; and
+ * for a lead that a byte that does not continue it, or the end, cuts
+ * short. A format replaces only the byte at s when this is 0, and goes on
+ * at the next, so a sequence cut short gives a replacement for each of
+ * its bytes: E2 82 41 gives two, then A. length is at least 1.
  */
-static size_t utf8_partial(const char *msg, size_t i) {
-    if (((uint8_t)msg[i] & 0xC0) != 0x80) return 0;
-    size_t start = i;
-    while (start > 0 && i - start < 3 && ((uint8_t)msg[start - 1] & 0xC0) == 0x80) start--;
-    if (start > 0 && (uint8_t)msg[start - 1] >= 0xC0) start--;
-    if (start < i && ((uint8_t)msg[start] & 0xC0) == 0xC0) return i - start;
-    return 0;
+static size_t utf8_sequence(const uint8_t *s, size_t length) {
+    uint8_t lead = s[0];
+    if (lead < 0x80) return 1;
+    size_t size;
+    uint8_t low = 0x80, high = 0xBF;     /* the second byte's range */
+    if (lead < 0xC2) {
+        return 0;                        /* a continuation byte, or C0 or C1 */
+    } else if (lead < 0xE0) {
+        size = 2;
+    } else if (lead < 0xF0) {
+        size = 3;
+        if (lead == 0xE0) low = 0xA0;    /* not below U+0800 */
+        if (lead == 0xED) high = 0x9F;   /* not a surrogate */
+    } else if (lead < 0xF5) {
+        size = 4;
+        if (lead == 0xF0) low = 0x90;    /* not below U+10000 */
+        if (lead == 0xF4) high = 0x8F;   /* not past U+10FFFF */
+    } else {
+        return 0;
+    }
+    if (length < size || s[1] < low || s[1] > high) return 0;
+    for (size_t k = 2; k < size; k++)
+        if ((s[k] & 0xC0) != 0x80) return 0;
+    return size;
 }
 
 /*
- * Add a JSON-escaped version of the message to the format builder.
- * Escapes " \ \n \r \t specially, and every other control byte (< 0x20) as
- * \u00XX — a raw control byte would make the line invalid JSON. Stops early
- * once `soft_limit` bytes have been used, and never emits a partial escape, so
- * the caller can always append the closing `"}` and newline and stay valid.
- * Nor does it end on part of a UTF-8 sequence, which JSON's UTF-8 does not
- * allow: when it stops inside one, it drops the bytes of it already added.
+ * Whether the well-formed sequence of size bytes at s is one that both
+ * formats escape though it is valid: a C1 control, U+0080 to U+009F, which
+ * is C2 80 to C2 9F, and which a terminal can act on as it does on ESC
+ * (U+009B is CSI, ESC [), or U+2028 or U+2029, E2 80 A8 and E2 80 A9,
+ * which end a line for a reader that splits lines the Unicode way, as
+ * U+0085, a C1 control, does too.
+ */
+static bool utf8_escaped(const uint8_t *s, size_t size) {
+    if (size == 2) return s[0] == 0xC2 && s[1] < 0xA0;
+    return size == 3 && s[0] == 0xE2 && s[1] == 0x80 && (s[2] == 0xA8 || s[2] == 0xA9);
+}
+
+/* --- JSON --- */
+
+/* Add \u and the four lowercase hex digits of code point, below 0x10000. */
+static void json_add_code_point(lc_format *fmt, uint32_t code_point) {
+    char escape[6] = { '\\', 'u', HEX[(code_point >> 12) & 0xF], HEX[(code_point >> 8) & 0xF],
+                       HEX[(code_point >> 4) & 0xF], HEX[code_point & 0xF] };
+    lc_format_add_string(fmt, escape, sizeof escape);
+}
+
+/*
+ * Add the message to the format builder as the text of a JSON string,
+ * which RFC 8259 requires to be UTF-8, a sequence at a time:
+ *   " and \ as \" and \\; \n, \r and \t as they are written in JSON, and
+ *     every other byte below 0x20 as \u00XX, as a raw one is not JSON;
+ *   a C1 control, U+2028 and U+2029 (utf8_escaped) as \u0080 to \u009f,
+ *     \u2028 and \u2029, so the line is one line for any reader, and none
+ *     reaches a terminal;
+ *   each byte from 0x80 up that starts no well-formed sequence
+ *     (utf8_sequence) as \ufffd, the replacement character;
+ *   every other byte below 0x80, 0x7f among them, and every other
+ *     well-formed sequence, as it is.
+ * It stops before the first escape or sequence that would take it past
+ * soft_limit bytes used, so that the caller can always add the closing
+ * `","tid":<n>}` and newline, and the line is cut after a whole escape
+ * and a whole sequence, still valid JSON.
  */
 static void format_add_json_escaped(lc_format *fmt, const char *msg, size_t len,
                                     size_t soft_limit) {
-    for (size_t i = 0; i < len; i++) {
-        /* An escape is at most 6 bytes (\u00XX); stop if it would not leave room
-         * under the soft limit, so the fixed closing always fits afterwards. */
-        if (fmt->used + 6 > soft_limit) {
-            size_t partial = utf8_partial(msg, i);
-            if (fmt->used >= partial) fmt->used -= partial;
-            break;
-        }
-        char c = msg[i];
-        switch (c) {
-        case '"':  lc_format_add_string(fmt, "\\\"", 2); break;
-        case '\\': lc_format_add_string(fmt, "\\\\", 2); break;
-        case '\n': lc_format_add_string(fmt, "\\n", 2); break;
-        case '\r': lc_format_add_string(fmt, "\\r", 2); break;
-        case '\t': lc_format_add_string(fmt, "\\t", 2); break;
-        default:
-            if ((uint8_t)c < 0x20) {
-                char esc[6] = { '\\', 'u', '0', '0', HEX[((uint8_t)c >> 4) & 0xF], HEX[(uint8_t)c & 0xF] };
-                lc_format_add_string(fmt, esc, 6);
-            } else {
-                lc_format_add_char(fmt, c);
+    const uint8_t *s = (const uint8_t *)msg;
+    size_t i = 0;
+    while (i < len) {
+        /* An escape is at most 6 bytes, \u00XX, \ufffd or \u2028, and a
+         * sequence at most 4. */
+        if (fmt->used + 6 > soft_limit) break;
+        uint8_t c = s[i];
+        if (c < 0x80) {
+            switch (c) {
+            case '"':  lc_format_add_string(fmt, "\\\"", 2); break;
+            case '\\': lc_format_add_string(fmt, "\\\\", 2); break;
+            case '\n': lc_format_add_string(fmt, "\\n", 2); break;
+            case '\r': lc_format_add_string(fmt, "\\r", 2); break;
+            case '\t': lc_format_add_string(fmt, "\\t", 2); break;
+            default:
+                if (c < 0x20) json_add_code_point(fmt, c);
+                else lc_format_add_char(fmt, (char)c);
+                break;
             }
-            break;
+            i++;
+            continue;
         }
+        size_t size = utf8_sequence(s + i, len - i);
+        if (size == 0) {
+            json_add_code_point(fmt, 0xFFFD);
+            size = 1;
+        } else if (size == 2 && utf8_escaped(s + i, size)) {
+            json_add_code_point(fmt, s[i + 1]);       /* C2 80 to C2 9F: U+0080 to U+009F */
+        } else if (size == 3 && utf8_escaped(s + i, size)) {
+            json_add_code_point(fmt, 0x2000u | (s[i + 2] & 0x3Fu));   /* E2 80 A8, A9 */
+        } else {
+            lc_format_add_string(fmt, msg + i, size);
+        }
+        i += size;
     }
 }
 
@@ -218,54 +328,82 @@ static void write_parts(int32_t fd, struct iovec *line, size_t parts) {
 }
 
 /*
- * The bytes a text line holds for message byte c: 4 for a control byte,
- * below 0x20 or 0x7f, as \xNN, so that no newline ends the line early and
- * no ESC starts a terminal's escape sequence; 2 for a backslash, as \\, so
- * that a message cannot spell an escape; and 1 for any other byte, which
- * goes out as it is, as UTF-8's bytes from 0x80 up do.
+ * The bytes a text line holds for the unit of the message that the length
+ * bytes at s start with, and in *span the message's bytes the unit takes:
+ *   a control byte, below 0x20 or 0x7f: 4, as \xNN, so that no newline
+ *     ends the line early and no ESC starts a terminal's escape sequence;
+ *   a backslash: 2, as \\, so that a message cannot spell an escape;
+ *   any other byte below 0x80: 1, as it is;
+ *   a well-formed UTF-8 sequence of n bytes (utf8_sequence): 4 n, each
+ *     byte as \xNN, for a C1 control, U+2028 and U+2029 (utf8_escaped),
+ *     else n, as it is;
+ *   a byte from 0x80 up that starts no well-formed sequence: 4, as \xNN.
+ * So the line is UTF-8, one line for any reader, and its text reads back
+ * to the message's bytes. length is at least 1.
  */
-static size_t text_size(uint8_t c) {
-    if (c < 0x20 || c == 0x7f) return 4;
-    return c == '\\' ? 2 : 1;
+static size_t text_unit(const uint8_t *s, size_t length, size_t *span) {
+    uint8_t c = s[0];
+    *span = 1;
+    if (c < 0x80) {
+        if (c < 0x20 || c == 0x7f) return 4;
+        return c == '\\' ? 2 : 1;
+    }
+    size_t size = utf8_sequence(s, length);
+    if (size == 0) return 4;
+    *span = size;
+    return utf8_escaped(s, size) ? 4 * size : size;
 }
 
 /*
- * The index of the first byte of the message that text_size grows, or
- * length when none does. It tests 8 bytes at a time first, as a word: the
- * word has a byte below 0x20 exactly when (word - 0x20 in each byte) &
- * ~word has a top bit set, and a byte equal to 0x7f or to a backslash
- * exactly when the word XORed with that byte in each byte has a zero
- * byte, found the same way with 0x01. Then it finds the byte one at a time.
+ * The index of the first unit of the message that text_unit writes other
+ * than as it is, or length when none is. It tests 8 bytes at a time, as a
+ * word, while they are all below 0x80 and none is to be escaped: the word
+ * has a byte below 0x20 exactly when (word - 0x20 in each byte) & ~word
+ * has a top bit set, a byte equal to 0x7f or to a backslash exactly when
+ * the word XORed with that byte in each byte has a zero byte, found the
+ * same way with 0x01, and a byte from 0x80 up exactly when the word has a
+ * top bit set. Past a word that fails, it takes one unit, a byte below
+ * 0x80 or a sequence, and goes back to words.
  */
 static size_t first_to_escape(const char *message, size_t length) {
     const uint64_t ones = 0x0101010101010101u, tops = 0x8080808080808080u;
+    const uint8_t *s = (const uint8_t *)message;
     size_t i = 0;
-    for (; i + 8 <= length; i += 8) {
-        uint64_t word;
-        __builtin_memcpy(&word, message + i, sizeof word);
-        uint64_t del = word ^ (ones * 0x7f);
-        uint64_t backslash = word ^ (ones * '\\');
-        uint64_t found = ((word - ones * 0x20) & ~word) |
-                         ((del - ones) & ~del) |
-                         ((backslash - ones) & ~backslash);
-        if (found & tops) break;
+    while (i < length) {
+        if (i + 8 <= length) {
+            uint64_t word;
+            __builtin_memcpy(&word, s + i, sizeof word);
+            uint64_t del = word ^ (ones * 0x7f);
+            uint64_t backslash = word ^ (ones * '\\');
+            uint64_t found = word |
+                             ((word - ones * 0x20) & ~word) |
+                             ((del - ones) & ~del) |
+                             ((backslash - ones) & ~backslash);
+            if ((found & tops) == 0) {
+                i += 8;
+                continue;
+            }
+        }
+        size_t span;
+        if (text_unit(s + i, length - i, &span) != span) return i;
+        i += span;
     }
-    for (; i < length; i++)
-        if (text_size((uint8_t)message[i]) != 1) return i;
     return length;
 }
 
 /*
- * Write a text line whose message has a byte to escape, escaping it as the
+ * Write a text line whose message has a unit to escape, escaping it as the
  * line is built, in one buffer of LOG_LINE_MAX bytes, prefix and newline
- * with it, and written with one writev. A line that does not fit is cut at
- * a whole escape and a whole UTF-8 sequence and ends in "..." before its
- * newline, as LC_PRINT_LINE's does. Not inlined, so that a line with
- * nothing to escape does not take the buffer's stack.
+ * with it, and written with one writev. A line that does not fit is cut
+ * after a whole unit, so after a whole escape and a whole UTF-8 sequence,
+ * and ends in "..." before its newline, as LC_PRINT_LINE's does. Not
+ * inlined, so that a line with nothing to escape does not take the
+ * buffer's stack.
  */
 [[gnu::noinline]]
 static void write_escaped_text_line(int32_t fd, lc_log_level level,
                                     const char *message, size_t length) {
+    const uint8_t *s = (const uint8_t *)message;
     char line[LOG_LINE_MAX];
     size_t used = build_prefix(line, sizeof line, level);
 
@@ -273,30 +411,37 @@ static void write_escaped_text_line(int32_t fd, lc_log_level level,
      * the room, so a long message costs no more than the buffer. */
     size_t room = sizeof line - 1 - used;
     size_t need = 0;
-    for (size_t i = 0; i < length && need <= room; i++)
-        need += text_size((uint8_t)message[i]);
+    size_t i = 0;
+    while (i < length && need <= room) {
+        size_t span;
+        need += text_unit(s + i, length - i, &span);
+        i += span;
+    }
     size_t end = need > room ? sizeof line - 4 : sizeof line - 1;
 
-    size_t i = 0;
-    for (; i < length; i++) {
-        uint8_t c = (uint8_t)message[i];
-        size_t n = text_size(c);
+    i = 0;
+    while (i < length) {
+        size_t span;
+        size_t n = text_unit(s + i, length - i, &span);
         if (used + n > end) break;
-        if (n == 4) {
-            line[used]     = '\\';
-            line[used + 1] = 'x';
-            line[used + 2] = HEX[c >> 4];
-            line[used + 3] = HEX[c & 0xF];
-        } else if (n == 2) {
+        if (n == span) {                    /* as it is */
+            for (size_t k = 0; k < span; k++) line[used + k] = (char)s[i + k];
+        } else if (n == 2) {                /* a backslash */
             line[used]     = '\\';
             line[used + 1] = '\\';
-        } else {
-            line[used] = (char)c;
+        } else {                            /* each byte as \xNN */
+            for (size_t k = 0; k < span; k++) {
+                char *escape = line + used + 4 * k;
+                escape[0] = '\\';
+                escape[1] = 'x';
+                escape[2] = HEX[s[i + k] >> 4];
+                escape[3] = HEX[s[i + k] & 0xF];
+            }
         }
         used += n;
+        i += span;
     }
     if (i < length) {
-        used -= utf8_partial(message, i);
         line[used++] = '.';
         line[used++] = '.';
         line[used++] = '.';
@@ -309,8 +454,9 @@ static void write_escaped_text_line(int32_t fd, lc_log_level level,
 
 /*
  * Write a complete log line: prefix, message and newline in one writev.
- * A message with no byte to escape, the usual one, goes out from where it
- * is, whatever its length; one with a byte to escape is built in a buffer.
+ * A message with no unit to escape, the usual one, goes out from where it
+ * is, whatever its length; one with a unit to escape is built in a buffer.
+ * level is within the tables, as the callers clamp it.
  */
 static void write_log_line(lc_log_level level, const char *message, size_t msg_len) {
     if (log_format == LC_LOG_FORMAT_JSON) {
@@ -337,11 +483,13 @@ static void write_log_line(lc_log_level level, const char *message, size_t msg_l
 /* --- Simple logging --- */
 
 void lc_log(lc_log_level level, const char *message) {
+    level = clamp_level(level);
     if (level < log_min_level) return;
-    lc_log_string(level, message, lc_string_length(message));
+    write_log_line(level, message, lc_string_length(message));
 }
 
 void lc_log_string(lc_log_level level, const char *message, size_t length) {
+    level = clamp_level(level);
     if (level < log_min_level) return;
     write_log_line(level, message, length);
 }
@@ -349,6 +497,7 @@ void lc_log_string(lc_log_level level, const char *message, size_t length) {
 /* --- Formatted logging --- */
 
 void lc_log_begin(lc_log_entry *entry, lc_log_level level) {
+    level = clamp_level(level);
     entry->level = level;
     if (level < log_min_level) {
         entry->fmt = lc_format_start(entry->buffer, 0);
@@ -360,9 +509,11 @@ void lc_log_begin(lc_log_entry *entry, lc_log_level level) {
 void lc_log_commit(lc_log_entry *entry) {
     /* lc_log_begin filtered the entry: its zero-length builder has a NULL
      * buffer and stored nothing, so write nothing, even if the level has
-     * been lowered since. */
-    if (entry->fmt.buffer == NULL || entry->level < log_min_level) return;
+     * been lowered since. The level is clamped again, as the entry's
+     * fields are the caller's. */
+    lc_log_level level = clamp_level(entry->level);
+    if (entry->fmt.buffer == NULL || level < log_min_level) return;
 
     lc_format_finish(&entry->fmt);
-    write_log_line(entry->level, entry->buffer, lc_format_length(&entry->fmt));
+    write_log_line(level, entry->buffer, lc_format_length(&entry->fmt));
 }

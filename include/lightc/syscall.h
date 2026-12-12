@@ -540,7 +540,7 @@ _Static_assert(sizeof(lc_resource_usage) == 144, "lc_resource_usage must be 144 
  * from Linux 5.9, older than lightc's floor of 5.10, but a seccomp filter
  * can answer it with -ENOSYS, as lc_probe_kernel(LC_KFEAT_CLOSE_RANGE)
  * tells; <lightc/process.h>'s lc_close_range then closes what
- * /proc/self/fd lists instead.
+ * /proc/thread-self/fd lists instead.
  */
 [[nodiscard]] static inline lc_sysret lc_kernel_close_range(uint32_t first, uint32_t last, uint32_t flags) {
     return lc_syscall3(SYS_close_range, first, last, flags);

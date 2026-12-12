@@ -23,6 +23,8 @@
  *     of a syscall this arch has no __NR_* for; and its AUDIT_ARCH_*,
  *     against <linux/audit.h>'s. The compile for the other arch checks the
  *     other arch's numbers.
+ *   - <lightc/syscall_table.h>'s LC_SYS_X32_BIT, against x86_64's
+ *     __X32_SYSCALL_BIT, and that no LC_SYS_X86_64_* has that bit set.
  *   - Every macro of the public headers (include/, but for the generated
  *     syscall_nr.h files and syscall_table.h, whose SYS_* and LC_SYS_*
  *     names the syscall lists check) and of
@@ -75,7 +77,7 @@
 #include <linux/in6.h>       /* struct sockaddr_in6 */
 #include <linux/io_uring.h>  /* struct io_uring_sqe, IORING_* */
 #include <linux/limits.h>    /* XATTR_NAME_MAX, XATTR_SIZE_MAX, XATTR_LIST_MAX */
-#include <linux/magic.h>     /* CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC */
+#include <linux/magic.h>     /* CGROUP_SUPER_MAGIC, CGROUP2_SUPER_MAGIC, PROC_SUPER_MAGIC */
 #include <linux/memfd.h>     /* MFD_* */
 #include <linux/mman.h>      /* PROT_*, MAP_*, MADV_* */
 #include <linux/mount.h>     /* MS_* */
@@ -309,6 +311,10 @@ struct sockaddr {
      * lc_close_range use (<linux/sched.h>, <asm/resource.h>) */            \
     X(CLOSE_RANGE_UNSHARE) X(CLOSE_RANGE_CLOEXEC) X(CLONE_PIDFD)            \
     X(RLIMIT_NOFILE)                                                        \
+    /* src/kernel.h: procfs's magic number, which spawn.c, proc.c and       \
+     * userns.c check each fd they open under /proc for                     \
+     * (<linux/magic.h>) */                                                 \
+    X(PROC_SUPER_MAGIC)                                                     \
     X(ELFMAG1) X(ELFMAG2) X(ELFMAG3) X(ELFCLASS64) X(ELFDATA2LSB) X(ET_DYN) \
     X(EM_X86_64) X(EM_AARCH64) X(PT_NULL) X(PT_LOAD) X(PT_DYNAMIC) X(PF_X)  \
     X(PF_W) X(PF_R) X(DT_NULL) X(DT_NEEDED) X(DT_HASH) X(DT_STRTAB)         \
@@ -439,7 +445,14 @@ struct sockaddr {
     X(LC_AT_SYSINFO_EHDR, AT_SYSINFO_EHDR)                                  \
     X(LC_AT_MINSIGSTKSZ, AT_MINSIGSTKSZ)                                    \
     /* src/kernel.h */                                                      \
-    X(SOCK_CLOEXEC, O_CLOEXEC)
+    X(SOCK_CLOEXEC, O_CLOEXEC)                                              \
+    /* src/lightio_kernel.h: lightio's own copies of the io_uring opcodes   \
+     * it submits, enum constants of <linux/io_uring.h>, and of accept4's   \
+     * SOCK_CLOEXEC */                                                      \
+    X(LIO_IORING_OP_TIMEOUT, IORING_OP_TIMEOUT)                             \
+    X(LIO_IORING_OP_ACCEPT, IORING_OP_ACCEPT)                               \
+    X(LIO_IORING_OP_ASYNC_CANCEL, IORING_OP_ASYNC_CANCEL)                   \
+    X(LIO_SOCK_CLOEXEC, O_CLOEXEC)
 
 /*
  * X(name, probe): function-like macros of the UAPI, which must give the
@@ -576,6 +589,13 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     /* <lightc/io.h>: lc_file_map's flags, which lightc turns into an       \
      * madvise and an mmap flag */                                          \
     X(LC_FILE_MAP_WILLNEED) X(LC_FILE_MAP_POPULATE)                         \
+    /* <lightc/io.h>: lc_file_read_all_at's flags, which lightc turns into  \
+     * an open flag and openat2's resolve flags */                          \
+    X(LC_FILE_READ_NOFOLLOW) X(LC_FILE_READ_IN_ROOT)                        \
+    /* <lightc/io.h>: lc_directory_create_all_at's flag of a lookup in a    \
+     * root, and the walk's, which lightc turns into openat2's resolve      \
+     * flags */                                                             \
+    X(LC_DIRECTORY_IN_ROOT) X(LC_WALK_IN_ROOT)                              \
     /* <lightc/syscall.h>: an eBPF instruction's registers byte, which the  \
      * kernel declares as two bit-fields (abi_check checks the byte, and    \
      * test_bpf the nibbles) */                                             \
@@ -626,6 +646,11 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_LOG_REOPEN) X(LC_HAS_BPF) X(LC_HAS_HEAP_TRIM)                  \
     /* <lightc/version.h>: 0.2.1's feature macros */                        \
     X(LC_HAS_DIGEST) X(LC_HAS_PARSE_FLOAT) X(LC_HAS_INFLATE)                \
+    /* <lightc/version.h>: 0.2.2's feature macros */                        \
+    X(LC_HAS_COROUTINE_CONTEXT)                                             \
+    X(LC_HAS_FILE_READ_ALL_AT)                                              \
+    X(LC_HAS_DIRECTORY_CREATE_ALL_AT)                                       \
+    X(LC_HAS_USERNS_SET_MAPS_PIDFD)                                         \
     /* <lightc/digest.h>: the sizes of a SHA-256 digest, in bytes and in    \
      * hex digits */                                                        \
     X(LC_SHA256_BYTES) X(LC_SHA256_HEX)                                     \
@@ -900,6 +925,7 @@ enum { UAPI_FUNCTIONS(CAPTURE_FUNCTION) };
 #undef CLOSE_RANGE_CLOEXEC
 #undef CLONE_PIDFD
 #undef RLIMIT_NOFILE
+#undef PROC_SUPER_MAGIC
 #undef SA_RESTORER
 #undef SA_SIGINFO
 #undef SIGPOLL
@@ -1414,6 +1440,8 @@ enum { AARCH64_HWCAPS(CAPTURE_HWCAP) };
 #include <lightc/socket.h>
 #include <lightc/syscall.h>
 #include <lightc/time.h>
+/* lightio's own kernel values, which go with it */
+#include "../src/lightio_kernel.h"
 
 /* --- Constants --- */
 
@@ -1824,6 +1852,34 @@ _Static_assert(AUDIT_ARCH_AARCH64 == 0xc00000b7U, "AUDIT_ARCH_AARCH64 differs fr
 #endif
 SYSCALLS(CHECK_TABLE_SYS)
 
+/*
+ * LC_SYS_X32_BIT, the bit that an x32 call's number has on x86_64, which a
+ * filter that refuses calls by number refuses after its arch check. The
+ * compile for x86_64 compares it with __X32_SYSCALL_BIT, of that arch's
+ * <asm/unistd.h>. aarch64's UAPI has no x32 ABI and no __X32_SYSCALL_BIT,
+ * so the compile for aarch64 cannot compare it: an #error checks that
+ * there is none to compare it with, and it must be bit 30 there, the value
+ * the x86_64 compile checks. ci/abilint.sh reads no macro of
+ * <lightc/syscall_table.h>, whose LC_SYS_* this section checks, and wants
+ * each name of the lists above defined in a header it reads, so this macro
+ * is in none of them.
+ *
+ * No x86_64 number of the table has the bit, which the compile for either
+ * arch checks: a filter that allows only the calls of its rows, each an
+ * LC_SYS_X86_64_<name>, allows no x32 call, as the header says.
+ */
+#if defined(__x86_64__)
+_Static_assert(LC_SYS_X32_BIT == __X32_SYSCALL_BIT, "LC_SYS_X32_BIT differs from __X32_SYSCALL_BIT");
+#elif defined(__aarch64__)
+#if defined(__X32_SYSCALL_BIT)
+#error "aarch64's UAPI defines __X32_SYSCALL_BIT: compare LC_SYS_X32_BIT with it"
+#endif
+_Static_assert(LC_SYS_X32_BIT == 0x40000000, "LC_SYS_X32_BIT is not bit 30, x86_64's __X32_SYSCALL_BIT");
+#endif
+#define CHECK_TABLE_NOT_X32(name) \
+    _Static_assert((LC_SYS_X86_64_##name & LC_SYS_X32_BIT) == 0, "LC_SYS_X86_64_" #name " has LC_SYS_X32_BIT set");
+TABLE_X86_64(CHECK_TABLE_NOT_X32)
+
 /* --- Errno values --- */
 
 /* The errnos of syscalls.def, without their leading E. */
@@ -2040,6 +2096,12 @@ SAME_FIELD(io_uring_params, cq_off, struct io_uring_params, cq_off)
 SAME_SIZE(lio_kernel_timespec, struct __kernel_timespec)
 SAME_FIELD(lio_kernel_timespec, tv_sec, struct __kernel_timespec, tv_sec)
 SAME_FIELD(lio_kernel_timespec, tv_nsec, struct __kernel_timespec, tv_nsec)
+
+/* src/lightio_kernel.h: lightio's own copy, which its IORING_OP_TIMEOUTs
+ * read. */
+SAME_SIZE(lio_timespec, struct __kernel_timespec)
+SAME_FIELD(lio_timespec, tv_sec, struct __kernel_timespec, tv_sec)
+SAME_FIELD(lio_timespec, tv_nsec, struct __kernel_timespec, tv_nsec)
 
 /*
  * src/kernel.h: getdents64's records. No UAPI header defines struct

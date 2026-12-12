@@ -66,6 +66,17 @@ void lc_runtime_init(void *stack_top);
  * AT_SECURE is 1 when exec gave the program privilege, by setuid, setgid or
  * file capabilities, and 0 otherwise: at 1, its environment is that of
  * whoever ran it, which it should not trust.
+ *
+ * At 1, _start makes sure fds 0, 1 and 2 are open before anything else
+ * runs, so that no file the program opens becomes one of them: it opens
+ * each that is closed, fd 0 on /dev/full write-only and fds 1 and 2 on
+ * /dev/null read-only, and where it cannot, the process ends with status
+ * 127 before main (arch/x86_64/start.S says how). The rest of what the
+ * program inherits is still its caller's, its arguments and environment,
+ * its fds above 2, its umask, rlimits, signal mask and dispositions,
+ * itimers, working directory and root, and any seccomp filter, and the
+ * program checks or resets what it relies on: docs/guide.html lists each,
+ * and how.
  */
 #define LC_AT_NULL              0   /* ends the vector: not an entry */
 #define LC_AT_EXECFD            2   /* the program's file descriptor */

@@ -4,12 +4,23 @@
  *
  * lc_kernel_openat2 and lc_openat_in open a path in a root with openat2's
  * RESOLVE_IN_ROOT: "..", "/" and symlinks, absolute ones too, stay in it,
- * and a magic link fails with LC_ERR_LOOP. Without openat2, which a
- * seccomp filter stands in for here, lc_openat_in fails with the filter's
- * errno and opens nothing. lc_file_write_all_at with LC_FILE_WRITE_IN_ROOT
- * writes in a root so. lc_directory_walk visits a tree depth first, with
+ * and a magic link fails with LC_ERR_LOOP, but one at the end of path
+ * with O_PATH | O_NOFOLLOW, which opens as itself. Without openat2, which
+ * a seccomp filter stands in for here, lc_openat_in fails with the
+ * filter's errno and opens nothing. lc_file_write_all_at with
+ * LC_FILE_WRITE_IN_ROOT writes in a root so, and lc_file_read_all_at with
+ * LC_FILE_READ_IN_ROOT reads in one so; each takes a regular file only,
+ * and refuses a FIFO, a directory or a device there before a byte is
+ * written or read. lc_directory_walk visits a tree depth first, with
  * an fd per level, and visits each symlink as one, also one that a rename
  * swaps in for a directory while it walks.
+ *
+ * lc_directory_create_all_at with LC_DIRECTORY_IN_ROOT makes directories
+ * in a root so, by one name at a time in a directory a lookup in the root
+ * found, and gives an fd of the last; lc_directory_walk with
+ * LC_WALK_IN_ROOT looks its start up in a root so. Without openat2 each
+ * fails closed: the seccomp tests check them with lc_openat_in, and the
+ * faultinject build stands in for both errors.
  *
  * Each test makes the files it needs under build/test_openat.dir, from
  * the source root, where ninja test runs the suite, and removes them.
@@ -27,6 +38,7 @@
 
 #include "test.h"
 #include <lightc/format.h>
+#include <lightc/heap.h>
 #include <lightc/io.h>
 #include <lightc/probe.h>
 #include <lightc/string.h>
@@ -482,12 +494,23 @@ static void test_openat_in_creates_in_root(void) {
     remove_base();
 }
 
+/* A walk's visit that counts the visits in the int32_t at arg. */
+static int32_t count_visit(const lc_directory_walk_entry *entry, void *arg) {
+    (void)entry;
+    (*(int32_t *)arg)++;
+    return 0;
+}
+
 /*
  * Without openat2, lc_openat_in fails with the errno the kernel or the
  * filter gives, and opens nothing: not with openat, which the filter lets
  * through and which would have opened what was asked, outside the root
  * too. lc_file_write_all_at with LC_FILE_WRITE_IN_ROOT fails so too, and
  * writes nothing, plain or atomic.
+ *
+ * So do lc_directory_create_all_at with LC_DIRECTORY_IN_ROOT, which makes
+ * nothing and gives *fd -1, and a walk with LC_WALK_IN_ROOT, whose one
+ * visit is its start's error.
  */
 static void check_fails_closed(int32_t error) {
     int32_t root = open_dir(ROOT);
@@ -505,6 +528,16 @@ static void check_fails_closed(int32_t error) {
     TEST_ASSERT_EQ(lc_file_write_all_at(root, "secret", "changed", 7, 0600, LC_FILE_WRITE_IN_ROOT).error, error);
     TEST_ASSERT_EQ(lc_file_write_all_at(root, "etc/hosts", "changed", 7, 0600,
                                         LC_FILE_WRITE_ATOMIC | LC_FILE_WRITE_IN_ROOT).error, error);
+    int32_t made_fd = 5;
+    lc_result made = lc_directory_create_all_at(root, "etc/made/below", 0755, LC_DIRECTORY_IN_ROOT, &made_fd);
+    TEST_ASSERT_EQ(made.error, error);
+    TEST_ASSERT_EQ(made.value, 0);
+    TEST_ASSERT_EQ(made_fd, -1);
+    int32_t visits = 0;
+    TEST_ASSERT_EQ(lc_directory_walk(root, "a", LC_WALK_IN_ROOT, count_visit, &visits).error, error);
+    TEST_ASSERT_EQ(visits, 1);
+    TEST_ASSERT_EQ(type_at(root, "outside/made"), LC_DT_UNKNOWN);
+    TEST_ASSERT_EQ(type_at(AT_FDCWD, OUTSIDE "/made"), LC_DT_UNKNOWN);
     TEST_ASSERT_EQ(open_fds(), fds);
     TEST_ASSERT_EQ(type_at(root, "new"), LC_DT_UNKNOWN);
     TEST_ASSERT(file_holds(root, "secret", "inside"));
@@ -742,6 +775,552 @@ static void test_file_write_all_at_relative(void) {
     lc_kernel_close_file((int32_t)base);
     remove_base();
 }
+
+/* ===== Regular files only: a read in a root, and what a root may hold =====
+ *
+ * lc_file_read_all_at with LC_FILE_READ_IN_ROOT looks path up as
+ * lc_openat_in does, and reads a regular file only. A plain write in a
+ * root writes a regular file only too: whatever else the lookup finds, a
+ * FIFO, a directory or a device, is refused before a byte is written or
+ * read. The device is /dev/null and /dev/zero, in the root "/", as a test
+ * cannot make one without privilege.
+ */
+
+/* lc_file_read_all_at(dirfd, path, flags, 4096)'s error; -1 when it read
+ * text, and -2 when it read something else, or failed and left a buffer. */
+static int32_t read_at(int32_t dirfd, const char *path, int32_t flags, const char *text) {
+    uint8_t *data = (uint8_t *)(uintptr_t)1;    /* not what the call leaves */
+    size_t size = 1;
+    lc_result r = lc_file_read_all_at(dirfd, path, flags, 4096, &data, &size);
+    if (r.error != 0) return data == NULL && size == 0 ? r.error : -2;
+    size_t length = lc_string_length(text);
+    bool same = size == length && r.value == (int64_t)length && lc_bytes_compare(data, text, length) == 0;
+    lc_heap_free(data);
+    return same ? -1 : -2;
+}
+
+/* With LC_FILE_READ_IN_ROOT, "..", "/" and ROOT's symlinks stay in it:
+ * a/up, abs and ../secret read ROOT/secret, where without it they read
+ * BASE/secret, and abs_out names a file under ROOT, which is not there. A
+ * symlink at the end is refused with LC_FILE_READ_NOFOLLOW, one on the way
+ * is followed in the root, and a magic link gives LC_ERR_LOOP. */
+static void test_file_read_all_at_in_root(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    const int32_t in_root = LC_FILE_READ_IN_ROOT;
+
+    /* Unconfined, the fixture leads out. */
+    TEST_ASSERT_EQ(read_at(root, "a/up", 0, "outside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "abs_out", 0, "outside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "../secret", 0, "outside"), -1);
+
+    TEST_ASSERT_EQ(read_at(root, "a/up", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "abs", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "../secret", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "/secret", in_root, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "abs_out", in_root, "inside"), LC_ERR_NOENT);
+    TEST_ASSERT_EQ(read_at(root, "abs", in_root | LC_FILE_READ_NOFOLLOW, "inside"), LC_ERR_LOOP);
+    TEST_ASSERT_EQ(read_at(root, "a/b/../up", in_root | LC_FILE_READ_NOFOLLOW, "inside"), LC_ERR_LOOP);
+    TEST_ASSERT_EQ(read_at(root, "abs_dir/secret", in_root | LC_FILE_READ_NOFOLLOW, "inside"), -1);
+    TEST_ASSERT_EQ(read_at(root, "etc", in_root, "x"), LC_ERR_ISDIR);
+
+    /* The magic links of a root that holds /proc: followed without the
+     * flag, refused with it. */
+    int32_t slash = open_dir("/");
+    TEST_REQUIRE(slash >= 0);
+    TEST_ASSERT_EQ(read_at(slash, "proc/self/cwd/" BASE "/secret", 0, "outside"), -1);
+    TEST_ASSERT_EQ(read_at(slash, "proc/self/cwd/" BASE "/secret", in_root, "outside"), LC_ERR_LOOP);
+    lc_kernel_close_file(slash);
+
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/* In a root, a plain write and a read refuse what is not a regular file,
+ * and leave no fd open: a FIFO gives the write LC_ERR_NXIO while no reader
+ * holds it, as its open does with O_NONBLOCK, and LC_ERR_NODEV once one
+ * does, and the reader then finds no byte; it gives the read LC_ERR_NODEV
+ * either way. A directory gives LC_ERR_ISDIR, a device LC_ERR_NODEV.
+ * Without the root, a plain write still opens what is there, as /dev/null.
+ * An atomic write in the root replaces the FIFO, never opening it. */
+static void test_in_root_refuses_what_is_not_regular(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_mknodat(root, "fifo", S_IFIFO | 0600, 0), 0);
+    const int32_t in_root = LC_FILE_WRITE_IN_ROOT;
+    int32_t fds = open_fds();
+
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "fifo", "x", 1, 0644, in_root).error, LC_ERR_NXIO);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "fifo", "x", 1, 0, LC_FILE_WRITE_EXISTING | in_root).error,
+                   LC_ERR_NXIO);
+    TEST_ASSERT_EQ(read_at(root, "fifo", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_NODEV);
+    lc_sysret reader = lc_kernel_open_file(ROOT "/fifo", O_RDONLY | O_NONBLOCK | O_CLOEXEC, 0);
+    TEST_REQUIRE(reader >= 0);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "fifo", "x", 1, 0644, in_root).error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "/fifo", "x", 1, 0644, LC_FILE_WRITE_NOFOLLOW | in_root).error,
+                   LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_at(root, "fifo", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_NODEV);
+    char byte = 0;
+    TEST_ASSERT_EQ(lc_kernel_read_bytes((int32_t)reader, &byte, 1), 0);    /* no byte, no writer left */
+    lc_kernel_close_file((int32_t)reader);
+
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "outside", "x", 1, 0644, in_root).error, LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(lc_file_write_all_at(root, "etc", "x", 1, 0644, in_root).error, LC_ERR_ISDIR);
+    TEST_ASSERT_EQ(read_at(root, "outside", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_ISDIR);
+
+    int32_t slash = open_dir("/");
+    TEST_REQUIRE(slash >= 0);
+    TEST_ASSERT_EQ(lc_file_write_all_at(slash, "dev/null", "x", 1, 0, LC_FILE_WRITE_EXISTING | in_root).error,
+                   LC_ERR_NODEV);
+    TEST_ASSERT_EQ(lc_file_write_all_at(slash, "/dev/null", "x", 1, 0644, in_root).error, LC_ERR_NODEV);
+    TEST_ASSERT_EQ(read_at(slash, "dev/zero", LC_FILE_READ_IN_ROOT, "x"), LC_ERR_NODEV);
+    TEST_ASSERT_OK(lc_file_write_all_at(slash, "dev/null", "x", 1, 0, LC_FILE_WRITE_EXISTING));
+    lc_kernel_close_file(slash);
+    TEST_ASSERT_EQ(open_fds(), fds);
+
+    TEST_ASSERT_OK(lc_file_write_all_at(root, "fifo", "atomic", 6, 0644, LC_FILE_WRITE_ATOMIC | in_root));
+    TEST_ASSERT_EQ(type_at(root, "fifo"), LC_DT_REG);
+    TEST_ASSERT(file_holds(root, "fifo", "atomic"));
+
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/* A magic link at the end of path, with O_PATH | O_NOFOLLOW, opens as
+ * itself, as openat2(2) has it for RESOLVE_NO_MAGICLINKS: the fd is an
+ * O_PATH one of the link, which statx sees as a symlink. Without O_PATH,
+ * or without O_NOFOLLOW, it gives LC_ERR_LOOP, and so does one on the way
+ * with any flags. The links are /proc/self's cwd, root and fd/N, which
+ * qemu-user does not stand in for. */
+static void test_openat_in_magic_link_at_the_end_with_o_path(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    lc_sysret proc = lc_kernel_open_file("/proc/self", O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(proc >= 0);
+    lc_sysret mine = lc_kernel_open_file(BASE "/secret", O_RDONLY | O_CLOEXEC, 0);
+    TEST_REQUIRE(mine >= 0);
+    char fd_path[32];
+    lc_format f = lc_format_start(fd_path, sizeof fd_path);
+    lc_format_add_text(&f, "fd/");
+    lc_format_add_signed(&f, mine);
+    lc_format_finish(&f);
+
+    const char *const links[] = { "cwd", "root", fd_path };
+    for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) {
+        lc_result r = lc_openat_in((int32_t)proc, links[i], O_PATH | O_NOFOLLOW, 0);
+        TEST_ASSERT_OK(r);
+        if (r.error == 0) {
+            lc_file_info info;
+            TEST_ASSERT_OK(lc_file_stat_fd((int32_t)r.value, &info));
+            TEST_ASSERT_EQ(info.type, LC_DT_LNK);
+            TEST_ASSERT_EQ(lc_kernel_fcntl((int32_t)r.value, F_GETFD, 0), (lc_sysret)FD_CLOEXEC);
+            lc_kernel_close_file((int32_t)r.value);
+        }
+        TEST_ASSERT_EQ(lc_openat_in((int32_t)proc, links[i], O_PATH, 0).error, LC_ERR_LOOP);
+        TEST_ASSERT_EQ(lc_openat_in((int32_t)proc, links[i], O_RDONLY | O_NOFOLLOW, 0).error, LC_ERR_LOOP);
+    }
+    TEST_ASSERT_EQ(lc_openat_in((int32_t)proc, "cwd/" BASE "/secret", O_PATH | O_NOFOLLOW, 0).error,
+                   LC_ERR_LOOP);
+
+    lc_kernel_close_file((int32_t)mine);
+    lc_kernel_close_file((int32_t)proc);
+    remove_base();
+}
+
+/* ===== lc_directory_create_all_at in a root =====
+ *
+ * With LC_DIRECTORY_IN_ROOT each lookup of the call is lc_openat_in's, and
+ * each directory it makes is made by one name, in a directory such a
+ * lookup found: in make_root's root, wherever its symlinks lead without it.
+ */
+
+/* How many entries the directory at path has, "." and ".." left out, or
+ * -1. */
+static int32_t entries(const char *path) {
+    lc_directory dir;
+    if (lc_is_err(lc_directory_open(&dir, path))) return -1;
+    int32_t count = 0;
+    lc_directory_entry entry;
+    while (lc_directory_next(&dir, &entry))
+        if (!is_dot(entry.name)) count++;
+    int32_t result = dir.error ? -1 : count;
+    lc_directory_close(&dir);
+    return result;
+}
+
+/* Is fd an O_PATH, close-on-exec fd of the directory at path, by its
+ * device and inode? It closes fd. */
+static bool held_is(int32_t fd, const char *path) {
+    if (fd < 0) return false;
+    lc_file_info held, named;
+    bool same = lc_is_ok(lc_file_stat_fd(fd, &held)) &&
+                lc_is_ok(lc_file_stat_at(AT_FDCWD, path, AT_SYMLINK_NOFOLLOW, &named)) &&
+                held.type == LC_DT_DIR && held.inode == named.inode &&
+                held.dev_major == named.dev_major && held.dev_minor == named.dev_minor;
+    lc_sysret flags = lc_kernel_fcntl(fd, F_GETFL, 0);
+    lc_sysret fd_flags = lc_kernel_fcntl(fd, F_GETFD, 0);
+    lc_kernel_close_file(fd);
+    return same && flags >= 0 && (flags & O_PATH) && fd_flags >= 0 && (fd_flags & FD_CLOEXEC);
+}
+
+static void print_path(const char *path) {
+    _test_print_text("  path: ");
+    _test_print_text(path);
+    _test_print_text("\n");
+}
+
+/* lc_directory_create_all_at(root, path, mode, LC_DIRECTORY_IN_ROOT) makes
+ * made directories, and gives the fd of the one at expect, a path from the
+ * current directory that holds no symlink. */
+static void check_made(int32_t root, const char *path, int32_t mode, int64_t made, const char *expect) {
+    int32_t fd = -2;
+    lc_result r = lc_directory_create_all_at(root, path, mode, LC_DIRECTORY_IN_ROOT, &fd);
+    bool held = r.error == 0 && held_is(fd, expect);
+    if (r.error != 0 || r.value != made || !held) print_path(path);
+    TEST_ASSERT_EQ(r.error, 0);
+    TEST_ASSERT_EQ(r.value, made);
+    TEST_ASSERT(held);
+}
+
+/* The same call fails with error, after it made made directories, and
+ * gives *fd -1. */
+static void check_fails(int32_t root, const char *path, int32_t mode, int32_t error, int64_t made) {
+    int32_t fd = 5;
+    lc_result r = lc_directory_create_all_at(root, path, mode, LC_DIRECTORY_IN_ROOT, &fd);
+    if (r.error != error || r.value != made || fd != -1) print_path(path);
+    TEST_ASSERT_EQ(r.error, error);
+    TEST_ASSERT_EQ(r.value, made);
+    TEST_ASSERT_EQ(fd, -1);
+}
+
+/* A relative symlink that climbs above the root, an absolute one, "/" and
+ * ".." all lead to a directory in the root, where the call makes what is
+ * missing; without the flag the same call follows etc out of it. What an
+ * absolute symlink names outside the root is not there in it: dangling
+ * there, it gives LC_ERR_NOENT, its target not made, and a symlink to a
+ * file LC_ERR_NOTDIR. LC_FILE_WRITE_IN_ROOT, the same bit, means the
+ * same. Nothing is made outside the root, and the call leaves no fd open
+ * but the one it gives, an O_PATH root and AT_FDCWD as the root too. */
+static void test_directory_create_all_at_stays_in_root(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    (void)lc_kernel_umask(022);
+    int32_t fds = open_fds();
+
+    /* Unconfined, the fixture leads out. */
+    lc_result escaped = lc_directory_create_all_at(root, "etc/escaped", 0755, 0, NULL);
+    TEST_ASSERT_OK(escaped);
+    TEST_ASSERT_EQ(escaped.value, 1);
+    TEST_ASSERT_EQ(type_at(AT_FDCWD, OUTSIDE "/escaped"), LC_DT_DIR);
+
+    check_made(root, "etc/lib/volume", 0755, 2, ROOT "/outside/lib/volume");
+    check_made(root, "etc_abs/abs/volume", 0755, 2, ROOT "/outside/abs/volume");
+    check_made(root, "abs_dir/via-slash", 0755, 1, ROOT "/via-slash");
+    check_made(root, "../../up/volume", 0755, 2, ROOT "/up/volume");
+    check_made(root, "/a/b/../../dotdot", 0755, 1, ROOT "/dotdot");
+    check_made(root, "a/b/../../../../a/b/deep", 0755, 1, ROOT "/a/b/deep");
+    check_made(root, "etc", 0755, 0, ROOT "/outside");
+    check_made(root, "etc/../etc_abs/lib", 0755, 0, ROOT "/outside/lib");
+    static const char *const roots[] = { "/", "..", ".", "abs_dir", "etc/.." };
+    for (size_t i = 0; i < sizeof roots / sizeof roots[0]; i++) check_made(root, roots[i], 0755, 0, ROOT);
+
+    check_fails(root, "abs_out/x", 0755, LC_ERR_NOENT, 0);
+    check_fails(root, "dangling", 0755, LC_ERR_NOENT, 0);
+    check_fails(root, "dangling/x", 0755, LC_ERR_NOENT, 0);
+    check_fails(root, "a/up", 0755, LC_ERR_NOTDIR, 0);
+    check_fails(root, "a/up/x", 0755, LC_ERR_NOTDIR, 0);
+    check_fails(root, "abs/x", 0755, LC_ERR_NOTDIR, 0);
+    TEST_ASSERT_EQ(type_at(root, "made_by_link"), LC_DT_UNKNOWN);
+
+    /* Another flag of a lookup in a root is the same bit, and means the
+     * same. */
+    lc_result family = lc_directory_create_all_at(root, "etc/family", 0755, LC_FILE_WRITE_IN_ROOT, NULL);
+    TEST_ASSERT_OK(family);
+    TEST_ASSERT_EQ(family.value, 1);
+    TEST_ASSERT_EQ(type_at(root, "outside/family"), LC_DT_DIR);
+
+    /* An O_PATH root, and AT_FDCWD as the root. */
+    lc_sysret held = lc_kernel_open_file(ROOT, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(held >= 0);
+    check_made((int32_t)held, "../../etc/o-path", 0755, 1, ROOT "/outside/o-path");
+    int32_t here = open_dir(".");
+    TEST_REQUIRE(here >= 0);
+    TEST_REQUIRE_EQ(lc_kernel_fchdir((int32_t)held), 0);
+    lc_result cwd = lc_directory_create_all_at(AT_FDCWD, "/etc/../../etc/cwd", 0755, LC_DIRECTORY_IN_ROOT, NULL);
+    TEST_REQUIRE_EQ(lc_kernel_fchdir(here), 0);
+    TEST_ASSERT_OK(cwd);
+    TEST_ASSERT_EQ(cwd.value, 1);
+    TEST_ASSERT_EQ(type_at(AT_FDCWD, ROOT "/outside/cwd"), LC_DT_DIR);
+    lc_kernel_close_file(here);
+    lc_kernel_close_file((int32_t)held);
+
+    /* Outside the root: BASE holds secret, outside and root, and OUTSIDE
+     * the unconfined call's directory alone. */
+    TEST_ASSERT_EQ(entries(BASE), 3);
+    TEST_ASSERT_EQ(entries(OUTSIDE), 1);
+    TEST_ASSERT(file_holds(AT_FDCWD, BASE "/secret", "outside"));
+    TEST_ASSERT_EQ(open_fds(), fds);
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/* lc_directory_create_all's rules hold in a root: a path made twice, the
+ * mode less the umask, repeated and trailing slashes, "." and ".."; a file
+ * in the way, as the last component too, a symlink to a file and a FIFO
+ * give LC_ERR_NOTDIR, with the directories made before counted; a symlink
+ * to a directory is that directory, and a dangling one gives
+ * LC_ERR_NOENT; a loop of symlinks gives LC_ERR_LOOP, and so does a magic
+ * link; the kernel's errors are the call's. The fd may be NULL. */
+static void test_directory_create_all_at_rules_in_root(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    (void)lc_kernel_umask(022);
+    int32_t fds = open_fds();
+
+    check_made(root, "one/two/three", 0750, 3, ROOT "/one/two/three");
+    static const char *const levels[] = { ROOT "/one", ROOT "/one/two", ROOT "/one/two/three" };
+    for (size_t i = 0; i < 3; i++) {
+        lc_file_info info;
+        TEST_ASSERT_OK(lc_file_stat(levels[i], &info));
+        TEST_ASSERT_EQ(info.mode, (uint16_t)0750);
+    }
+    check_made(root, "one/two/three", 0750, 0, ROOT "/one/two/three");
+    TEST_ASSERT_EQ(entries(ROOT "/one/two/three"), 0);
+    check_made(root, "one/two/four", 0777, 1, ROOT "/one/two/four");
+    lc_file_info four;
+    TEST_ASSERT_OK(lc_file_stat(ROOT "/one/two/four", &four));
+    TEST_ASSERT_EQ(four.mode, (uint16_t)0755);
+    check_made(root, "//five///six//", 0700, 2, ROOT "/five/six");
+    check_made(root, "five/six/", 0700, 0, ROOT "/five/six");
+    check_made(root, "seven/./eight/../nine", 0700, 3, ROOT "/seven/nine");
+    TEST_ASSERT_EQ(type_at(root, "seven/eight"), LC_DT_DIR);
+    static const char *const there[] = { "seven/..", "/", "//", ".", "..", "./" };
+    for (size_t i = 0; i < sizeof there / sizeof there[0]; i++) check_made(root, there[i], 0700, 0, ROOT);
+
+    /* What is in the way. */
+    static const struct { const char *path; int32_t error; int64_t made; } failing[] = {
+        { "secret", LC_ERR_NOTDIR, 0 }, { "secret/", LC_ERR_NOTDIR, 0 }, { "secret/a", LC_ERR_NOTDIR, 0 },
+        { "secret/a/b/c", LC_ERR_NOTDIR, 0 }, { "new/../secret", LC_ERR_NOTDIR, 1 },
+        { "newer/../secret/a/b", LC_ERR_NOTDIR, 1 }, { "abs", LC_ERR_NOTDIR, 0 }, { "abs/a", LC_ERR_NOTDIR, 0 },
+        { "dangling", LC_ERR_NOENT, 0 }, { "dangling/a/b", LC_ERR_NOENT, 0 },
+        { "newest/../dangling", LC_ERR_NOENT, 1 }, { "fifo", LC_ERR_NOTDIR, 0 }, { "fifo/a", LC_ERR_NOTDIR, 0 },
+        { "loop1", LC_ERR_LOOP, 0 }, { "loop1/x", LC_ERR_LOOP, 0 }, { "self/x", LC_ERR_LOOP, 0 },
+        { "made/../loop2/x", LC_ERR_LOOP, 1 },
+    };
+    TEST_REQUIRE(lc_kernel_mknodat(root, "fifo", S_IFIFO | 0644, 0) == 0);
+    TEST_REQUIRE(make_link(root, "loop1", "loop2") && make_link(root, "loop2", "/loop1") &&
+                 make_link(root, "self", "self"));
+    for (size_t i = 0; i < sizeof failing / sizeof failing[0]; i++)
+        check_fails(root, failing[i].path, 0700, failing[i].error, failing[i].made);
+    TEST_ASSERT(file_holds(root, "secret", "inside"));
+    TEST_ASSERT_EQ(type_at(root, "made_by_link"), LC_DT_UNKNOWN);
+
+    /* A symlink to a directory, relative here, is gone through. */
+    TEST_REQUIRE(make_link(root, "to-dir", "a"));
+    check_made(root, "to-dir", 0700, 0, ROOT "/a");
+    check_made(root, "to-dir/x/y", 0700, 2, ROOT "/a/x/y");
+
+    /* A magic link, in the root "/". */
+    int32_t slash = open_dir("/");
+    TEST_REQUIRE(slash >= 0);
+    check_fails(slash, "proc/self/cwd/" BASE "/magic", 0700, LC_ERR_LOOP, 0);
+    lc_kernel_close_file(slash);
+    TEST_ASSERT_EQ(type_at(AT_FDCWD, BASE "/magic"), LC_DT_UNKNOWN);
+
+    /* The kernel's: a name of more than 255 bytes, and a directory the
+     * call may not write in, but as root. */
+    static char name[300];
+    lc_bytes_fill(name, 'n', sizeof name - 1);
+    name[sizeof name - 1] = '\0';
+    check_fails(root, name, 0700, LC_ERR_NAMETOOLONG, 0);
+    if (lc_kernel_getuid() != 0) {
+        check_fails(root, "locked/inner", 0500, LC_ERR_ACCES, 1);
+        TEST_REQUIRE_EQ(lc_kernel_fchmodat(root, "locked", 0700, 0), 0);
+        TEST_ASSERT_EQ(entries(ROOT "/locked"), 0);
+    }
+
+    /* No fd asked for. */
+    lc_result r = lc_directory_create_all_at(root, "no-fd/x", 0700, LC_DIRECTORY_IN_ROOT, NULL);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 2);
+    TEST_ASSERT_EQ(type_at(root, "no-fd/x"), LC_DT_DIR);
+    r = lc_directory_create_all_at(root, "no-fd/x", 0700, LC_DIRECTORY_IN_ROOT, NULL);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 0);
+
+    TEST_ASSERT_EQ(entries(BASE), 3);
+    TEST_ASSERT_EQ(entries(OUTSIDE), 0);
+    TEST_ASSERT_EQ(open_fds(), fds);
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/* Threads that make one deep path in the root at once, through a symlink,
+ * all succeed, and each directory is made once, as by
+ * lc_directory_create_all; each gets an fd of the same directory, in the
+ * root. */
+#define ROOT_RACE_THREADS 4
+#define ROOT_RACE_ROUNDS  20
+#define ROOT_RACE_LEVELS  5
+
+static int32_t root_race_go;
+static int32_t root_race_root;
+static char root_race_path[ROOT_RACE_ROUNDS][64];
+static lc_result root_race_result[ROOT_RACE_THREADS];
+static int32_t root_race_fd[ROOT_RACE_THREADS];
+
+static int32_t root_race_create(void *arg) {
+    uintptr_t who = (uintptr_t)arg;
+    int32_t round = (int32_t)(who / ROOT_RACE_THREADS);
+    uintptr_t i = who % ROOT_RACE_THREADS;
+    while (__atomic_load_n(&root_race_go, __ATOMIC_ACQUIRE) <= round) (void)lc_syscall0(SYS_sched_yield);
+    root_race_result[i] = lc_directory_create_all_at(root_race_root, root_race_path[round], 0700,
+                                                     LC_DIRECTORY_IN_ROOT, &root_race_fd[i]);
+    return 0;
+}
+
+static void test_directory_create_all_at_race_in_root(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    root_race_root = open_dir(ROOT);
+    TEST_REQUIRE(root_race_root >= 0);
+    root_race_go = 0;
+    int32_t shared = 0;
+    for (int32_t round = 0; round < ROOT_RACE_ROUNDS; round++) {
+        lc_format f = lc_format_start(root_race_path[round], sizeof root_race_path[round]);
+        lc_format_add_text(&f, "etc/round-");
+        lc_format_add_signed(&f, round);
+        lc_format_add_text(&f, "/a/b/c/d");
+        lc_format_finish(&f);
+
+        lc_thread threads[ROOT_RACE_THREADS];
+        for (uintptr_t i = 0; i < ROOT_RACE_THREADS; i++)
+            TEST_REQUIRE_OK(lc_thread_create(&threads[i], root_race_create,
+                                             (void *)((uintptr_t)round * ROOT_RACE_THREADS + i)));
+        __atomic_store_n(&root_race_go, round + 1, __ATOMIC_RELEASE);
+        for (int i = 0; i < ROOT_RACE_THREADS; i++) lc_thread_join(&threads[i]);
+
+        char expect[96];
+        f = lc_format_start(expect, sizeof expect);
+        lc_format_add_text(&f, ROOT "/outside/round-");
+        lc_format_add_signed(&f, round);
+        lc_format_add_text(&f, "/a/b/c/d");
+        lc_format_finish(&f);
+        int64_t made = 0, makers = 0;
+        for (int i = 0; i < ROOT_RACE_THREADS; i++) {
+            TEST_ASSERT_OK(root_race_result[i]);
+            TEST_ASSERT(held_is(root_race_fd[i], expect));
+            made += root_race_result[i].value;
+            if (root_race_result[i].value > 0) makers++;
+        }
+        TEST_ASSERT_EQ(made, ROOT_RACE_LEVELS);
+        if (makers > 1) shared++;
+    }
+    _test_print_text("  ");
+    lc_print_signed(TEST_FD, shared);
+    _test_print_text(" of ");
+    lc_print_signed(TEST_FD, ROOT_RACE_ROUNDS);
+    _test_print_text(" rounds had their directories made by more than one thread\n");
+    TEST_ASSERT_EQ(entries(OUTSIDE), 0);
+    lc_kernel_close_file(root_race_root);
+    remove_base();
+}
+
+#ifdef LC_FAULTINJECT
+/* Without openat2, as the kernel before 5.6 or a seccomp filter answers
+ * it, the call fails with that error at its first lookup, and makes no
+ * mkdirat, no openat and no statx: nothing is made, in the root or out of
+ * it, and *fd is -1. */
+static void test_directory_create_all_at_fails_closed(void) {
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    int32_t fds = open_fds();
+    static const int32_t errors[] = { LC_ERR_NOSYS, LC_ERR_PERM };
+    static const char *const paths[] = { "new/a/b", "etc/x", "abs_dir/y", "../../z", "a/b", "/", "dangling" };
+    const uint32_t count = sizeof paths / sizeof paths[0];
+    for (size_t e = 0; e < sizeof errors / sizeof errors[0]; e++) {
+        lc_fault_reset();
+        int64_t refused = fail_calls(SYS_openat2, 1, 0, errors[e]);
+        int64_t makes = fail_calls(SYS_mkdirat, 1, 0, LC_ERR_IO);
+        int64_t opens = fail_calls(SYS_openat, 1, 0, LC_ERR_IO);
+        int64_t stats = fail_calls(SYS_statx, 1, 0, LC_ERR_IO);
+        TEST_REQUIRE(refused >= 0 && makes >= 0 && opens >= 0 && stats >= 0);
+        for (uint32_t i = 0; i < count; i++) {
+            int32_t fd = 5;
+            lc_result r = lc_directory_create_all_at(root, paths[i], 0755, LC_DIRECTORY_IN_ROOT, &fd);
+            TEST_ASSERT_EQ(r.error, errors[e]);
+            TEST_ASSERT_EQ(r.value, 0);
+            TEST_ASSERT_EQ(fd, -1);
+        }
+        TEST_ASSERT_EQ(lc_fault_hits(refused), count);
+        TEST_ASSERT_EQ(lc_fault_hits(makes), 0);
+        TEST_ASSERT_EQ(lc_fault_hits(opens), 0);
+        TEST_ASSERT_EQ(lc_fault_hits(stats), 0);
+        lc_fault_reset();
+    }
+    TEST_ASSERT_EQ(type_at(root, "new"), LC_DT_UNKNOWN);
+    TEST_ASSERT_EQ(type_at(root, "outside/x"), LC_DT_UNKNOWN);
+    TEST_ASSERT_EQ(type_at(root, "y"), LC_DT_UNKNOWN);
+    TEST_ASSERT_EQ(type_at(root, "z"), LC_DT_UNKNOWN);
+    TEST_ASSERT_EQ(entries(BASE), 3);
+    TEST_ASSERT_EQ(entries(OUTSIDE), 0);
+    TEST_ASSERT_EQ(open_fds(), fds);
+    lc_kernel_close_file(root);
+    remove_base();
+}
+
+/*
+ * Each step of a call that makes n1/n2/n3 in the root made to fail once:
+ * the lookups are openat2's, the whole path's first, then one after each
+ * component, and the mkdirat calls one per component. A failure gives its
+ * error with the directories made before it, which stay, *fd -1, and no
+ * fd left open; no step falls back to openat. EAGAIN is tried again, as
+ * lc_openat_in tries it.
+ */
+static void test_directory_create_all_at_fault_steps_in_root(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_root());
+    int32_t root = open_dir(ROOT);
+    TEST_REQUIRE(root >= 0);
+    int32_t fds = open_fds();
+    static const struct { int64_t nr; uint32_t nth; int32_t error; int64_t made; } steps[] = {
+        { SYS_openat2, 1, LC_ERR_IO, 0 },        /* the whole path's: nothing made */
+        { SYS_mkdirat, 2, LC_ERR_NOSPC, 1 },     /* n2's: n1 stays */
+        { SYS_openat2, 3, LC_ERR_MFILE, 1 },     /* n1/n2's, n2 made, n1 there */
+        { SYS_openat2, 4, LC_ERR_NOMEM, 1 },     /* n1/n2/n3's, the one *fd gets, n3 made */
+    };
+    for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
+        lc_fault_reset();
+        int64_t rule = fail_calls(steps[i].nr, steps[i].nth, 1, steps[i].error);
+        int64_t opens = fail_calls(SYS_openat, 1, 0, LC_ERR_IO);
+        TEST_REQUIRE(rule >= 0 && opens >= 0);
+        check_fails(root, "n1/n2/n3", 0755, steps[i].error, steps[i].made);
+        TEST_ASSERT_EQ(lc_fault_hits(rule), 1);
+        TEST_ASSERT_EQ(lc_fault_hits(opens), 0);
+        lc_fault_reset();
+        TEST_ASSERT_EQ(open_fds(), fds);
+    }
+    check_made(root, "n1/n2/n3", 0755, 0, ROOT "/n1/n2/n3");
+
+    int64_t again = fail_calls(SYS_openat2, 2, 31, LC_ERR_AGAIN);
+    TEST_REQUIRE(again >= 0);
+    check_made(root, "m1/m2", 0755, 2, ROOT "/m1/m2");
+    TEST_ASSERT_EQ(lc_fault_hits(again), 31);
+    lc_fault_reset();
+    TEST_ASSERT_EQ(open_fds(), fds);
+    lc_kernel_close_file(root);
+    remove_base();
+}
+#endif
 
 /* ===== lc_directory_walk =====
  *
@@ -1001,6 +1580,121 @@ static void test_walk_never_follows_a_symlink(void) {
     remove_base();
 }
 
+/* The device and inode of the start a walk opened, from its first visit,
+ * which then skips it. */
+static lc_file_info walk_start;
+
+static int32_t note_start(const lc_directory_walk_entry *entry, void *arg) {
+    (void)arg;
+    if (entry->depth != 0 || entry->visit != LC_WALK_PRE) return 0;
+    if (lc_is_err(lc_file_stat_fd(entry->fd, &walk_start))) walk_start.inode = 0;
+    return LC_WALK_SKIP;
+}
+
+/* Does a walk of path, relative to dirfd, with flags, start at the
+ * directory at expect, a path from the current directory? */
+static bool walk_starts_at(int32_t dirfd, const char *path, int32_t flags, const char *expect) {
+    walk_start.inode = 0;
+    lc_file_info named;
+    return lc_is_ok(lc_directory_walk(dirfd, path, flags, note_start, NULL)) && walk_start.inode != 0 &&
+           lc_is_ok(lc_file_stat_at(AT_FDCWD, expect, AT_SYMLINK_NOFOLLOW, &named)) &&
+           walk_start.inode == named.inode && walk_start.dev_major == named.dev_major &&
+           walk_start.dev_minor == named.dev_minor;
+}
+
+/*
+ * The start's components before its last are followed: without
+ * LC_WALK_IN_ROOT, "slash" leads to the machine's root, and through it to
+ * OUTSIDE, as "up" does to BASE and its outside, and the walk visits
+ * secret_out. With it they are followed in the root WALK, where neither
+ * path is there: an LC_WALK_ERROR of LC_ERR_NOENT at depth 0, and nothing
+ * else. An absolute symlink, a relative one, "/" and ".." then lead to
+ * WALK's own a or a/b, which the walk goes through, below the start as
+ * without the flag. A start that is a symlink is LC_ERR_NOTDIR with the
+ * flag too. LC_WALK_SAME_MOUNT keeps its meaning, LC_FILE_READ_IN_ROOT,
+ * the same bit, means the same, an O_PATH root works, and every fd is
+ * closed.
+ */
+static void test_walk_in_root_start(void) {
+    REQUIRE_OPENAT2();
+    TEST_REQUIRE(make_walk());
+    int32_t walk = open_dir(WALK);
+    TEST_REQUIRE(walk >= 0);
+    TEST_REQUIRE(make_link(walk, "abs_a", "/a"));
+    static char out[4096 + 64];
+    lc_bytes_copy(out, "slash", 5);
+    TEST_REQUIRE(current_directory(out + 5, sizeof out - 64));
+    lc_format f = lc_format_start(out + lc_string_length(out), 64);
+    lc_format_add_text(&f, "/" OUTSIDE);
+    lc_format_finish(&f);
+    int32_t fds = open_fds();
+    policy p = { .on_error = 0 };
+
+    static const char *const leading_out[] = { out, "up/outside" };
+    for (size_t i = 0; i < sizeof leading_out / sizeof leading_out[0]; i++) {
+        lc_result r = walk_recording(walk, leading_out[i], 0, &p);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, 2);
+        TEST_ASSERT(find(LC_WALK_LEAF, "secret_out", NULL) != NULL);
+        r = walk_recording(walk, leading_out[i], LC_WALK_IN_ROOT, &p);
+        TEST_ASSERT_EQ(r.error, LC_ERR_NOENT);
+        TEST_ASSERT_EQ(r.value, 0);
+        TEST_ASSERT_EQ(record_count, 1);
+        TEST_ASSERT_EQ(records[0].visit, LC_WALK_ERROR);
+        TEST_ASSERT_EQ(records[0].error, LC_ERR_NOENT);
+        TEST_ASSERT_EQ(records[0].depth, (uint32_t)0);
+    }
+
+    static const struct { const char *start; const char *at; int64_t value; } starts[] = {
+        { "abs_a/b", WALK "/a/b", 2 }, { "slash/a", WALK "/a", 4 }, { "up/a", WALK "/a", 4 },
+        { "../../a", WALK "/a", 4 }, { "/a", WALK "/a", 4 }, { "l/b", WALK "/a/b", 2 },
+        { "slash/../l/.", WALK "/a", 4 },
+    };
+    for (size_t i = 0; i < sizeof starts / sizeof starts[0]; i++) {
+        lc_result r = walk_recording(walk, starts[i].start, LC_WALK_IN_ROOT, &p);
+        if (r.error != 0 || r.value != starts[i].value) {
+            _test_print_text("  start: ");
+            _test_print_text(starts[i].start);
+            _test_print_text("\n");
+        }
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, starts[i].value);
+        TEST_ASSERT(records[0].visit == LC_WALK_PRE && records[0].depth == 0 && records[0].fd_open);
+        if (starts[i].value == 2) {
+            check_record(LC_WALK_LEAF, "b1", LC_DT_REG, 1);
+        } else {
+            check_record(LC_WALK_LEAF, "a1", LC_DT_REG, 1);
+            check_record(LC_WALK_LEAF, "b/b1", LC_DT_REG, 2);
+        }
+        for (int32_t k = 0; k < record_count; k++) {
+            size_t n = lc_string_length(records[k].path);
+            TEST_ASSERT(!lc_string_contains(records[k].path, n, "secret_out", 10));
+        }
+        TEST_ASSERT(walk_starts_at(walk, starts[i].start, LC_WALK_IN_ROOT, starts[i].at));
+    }
+    TEST_ASSERT(walk_starts_at(walk, "slash/a", LC_WALK_IN_ROOT | LC_WALK_SAME_MOUNT, WALK "/a"));
+    TEST_ASSERT(walk_starts_at(walk, "slash/a", LC_FILE_READ_IN_ROOT, WALK "/a"));
+    lc_result both = walk_recording(walk, "up/a", LC_WALK_IN_ROOT | LC_WALK_SAME_MOUNT, &p);
+    TEST_ASSERT_OK(both);
+    TEST_ASSERT_EQ(both.value, 4);
+
+    static const char *const links[] = { "l", "abs_a", "slash", "up", "out" };
+    for (size_t i = 0; i < sizeof links / sizeof links[0]; i++) {
+        lc_result r = walk_recording(walk, links[i], LC_WALK_IN_ROOT, &p);
+        TEST_ASSERT_EQ(r.error, LC_ERR_NOTDIR);
+        TEST_ASSERT_EQ(record_count, 1);
+    }
+
+    lc_sysret held = lc_kernel_open_file(WALK, O_PATH | O_DIRECTORY | O_CLOEXEC, 0);
+    TEST_REQUIRE(held >= 0);
+    TEST_ASSERT(walk_starts_at((int32_t)held, "../abs_a/b", LC_WALK_IN_ROOT, WALK "/a/b"));
+    lc_kernel_close_file((int32_t)held);
+    TEST_ASSERT_EQ(lc_directory_walk(walk, "a", 0x4, note_start, NULL).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(open_fds(), fds);
+    lc_kernel_close_file(walk);
+    remove_base();
+}
+
 /*
  * A rename swaps a directory and a symlink to OUTSIDE while the walk goes
  * through their directory: a name the listing gave as a directory can be
@@ -1170,7 +1864,7 @@ static void test_walk_skip_and_stop(void) {
 
     /* Refused before any system call. */
     record_count = 0;
-    TEST_ASSERT_EQ(lc_directory_walk(AT_FDCWD, WALK, 2, record, &p).error, LC_ERR_INVAL);
+    TEST_ASSERT_EQ(lc_directory_walk(AT_FDCWD, WALK, 0x4, record, &p).error, LC_ERR_INVAL);
     TEST_ASSERT_EQ(lc_directory_walk(AT_FDCWD, WALK, 0, NULL, &p).error, LC_ERR_INVAL);
     TEST_ASSERT_EQ(lc_directory_walk(AT_FDCWD, NULL, 0, record, &p).error, LC_ERR_INVAL);
     TEST_ASSERT_EQ(record_count, 0);
@@ -1588,6 +2282,71 @@ static void test_walk_fault_steps(void) {
     }
     remove_base();
 }
+
+/*
+ * With LC_WALK_IN_ROOT and no openat2, as the kernel before 5.6 or a
+ * seccomp filter answers it, the start's open fails with that error: an
+ * LC_WALK_ERROR at depth 0 is the one visit, which ends the walk with it,
+ * and no openat is made in its place, with LC_WALK_SAME_MOUNT too. A walk
+ * without the flag makes no openat2. The start's lookup is lc_openat_in's,
+ * which tries EAGAIN again.
+ */
+static void test_walk_in_root_fails_closed(void) {
+    TEST_REQUIRE(make_walk());
+    int32_t walk = open_dir(WALK);
+    TEST_REQUIRE(walk >= 0);
+    bool has_openat2 = lc_probe_kernel(LC_KFEAT_OPENAT2).error == 0;
+    int32_t fds = open_fds();
+    static const int32_t errors[] = { LC_ERR_NOSYS, LC_ERR_PERM };
+    static const int32_t flags[] = { LC_WALK_IN_ROOT, LC_WALK_IN_ROOT | LC_WALK_SAME_MOUNT };
+    static const char *const starts[] = { ".", "a", "slash/a", "/", "../e" };
+    for (size_t e = 0; e < sizeof errors / sizeof errors[0]; e++) {
+        lc_fault_reset();
+        int64_t refused = fail_calls(SYS_openat2, 1, 0, errors[e]);
+        int64_t opens = fail_calls(SYS_openat, 1, 0, LC_ERR_IO);
+        TEST_REQUIRE(refused >= 0 && opens >= 0);
+        uint64_t walks = 0;
+        for (size_t f = 0; f < sizeof flags / sizeof flags[0]; f++) {
+            for (size_t i = 0; i < sizeof starts / sizeof starts[0]; i++) {
+                policy p = { .on_error = 0, .no_stat = true };
+                lc_result r = walk_recording(walk, starts[i], flags[f], &p);
+                walks++;
+                TEST_ASSERT_EQ(r.error, errors[e]);
+                TEST_ASSERT_EQ(r.value, 0);
+                TEST_ASSERT_EQ(record_count, 1);
+                TEST_ASSERT_EQ(records[0].visit, LC_WALK_ERROR);
+                TEST_ASSERT_EQ(records[0].error, errors[e]);
+                TEST_ASSERT_EQ(records[0].depth, (uint32_t)0);
+                TEST_ASSERT(!records[0].fd_open);
+            }
+        }
+        TEST_ASSERT_EQ(lc_fault_hits(refused), walks);
+        TEST_ASSERT_EQ(lc_fault_hits(opens), 0);
+        lc_fault_reset();
+    }
+
+    int64_t refused = fail_calls(SYS_openat2, 1, 0, LC_ERR_NOSYS);
+    TEST_REQUIRE(refused >= 0);
+    policy p = { .on_error = 0, .no_stat = true };
+    lc_result r = walk_recording(walk, ".", 0, &p);
+    TEST_ASSERT_OK(r);
+    TEST_ASSERT_EQ(r.value, 12);
+    TEST_ASSERT_EQ(lc_fault_hits(refused), 0);
+    lc_fault_reset();
+
+    if (has_openat2) {
+        int64_t again = fail_calls(SYS_openat2, 1, 31, LC_ERR_AGAIN);
+        TEST_REQUIRE(again >= 0);
+        r = walk_recording(walk, "slash/a", LC_WALK_IN_ROOT, &p);
+        TEST_ASSERT_OK(r);
+        TEST_ASSERT_EQ(r.value, 4);
+        TEST_ASSERT_EQ(lc_fault_hits(again), 31);
+        lc_fault_reset();
+    }
+    TEST_ASSERT_EQ(open_fds(), fds);
+    lc_kernel_close_file(walk);
+    remove_base();
+}
 #endif
 
 int main(int argc, char **argv, char **envp) {
@@ -1608,10 +2367,21 @@ int main(int argc, char **argv, char **envp) {
 #endif
     TEST_RUN(test_file_write_all_at_in_root);
     TEST_RUN(test_file_write_all_at_relative);
+    TEST_RUN(test_file_read_all_at_in_root);
+    TEST_RUN(test_in_root_refuses_what_is_not_regular);
+    TEST_RUN(test_openat_in_magic_link_at_the_end_with_o_path);
+    TEST_RUN(test_directory_create_all_at_stays_in_root);
+    TEST_RUN(test_directory_create_all_at_rules_in_root);
+    TEST_RUN(test_directory_create_all_at_race_in_root);
+#ifdef LC_FAULTINJECT
+    TEST_RUN(test_directory_create_all_at_fails_closed);
+    TEST_RUN(test_directory_create_all_at_fault_steps_in_root);
+#endif
 
     /* The walk */
     TEST_RUN(test_walk_visits_each_entry_in_order);
     TEST_RUN(test_walk_never_follows_a_symlink);
+    TEST_RUN(test_walk_in_root_start);
     TEST_RUN(test_walk_never_follows_a_symlink_swapped_in);
     TEST_RUN(test_walk_skip_and_stop);
     TEST_RUN(test_walk_reports_errors);
@@ -1623,6 +2393,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_walk_same_mount_bind_and_tmpfs);
 #ifdef LC_FAULTINJECT
     TEST_RUN(test_walk_fault_steps);
+    TEST_RUN(test_walk_in_root_fails_closed);
 #endif
 
     return test_main();

@@ -9,7 +9,8 @@ name: Nightly fuzzing
 # diff_format lc_format against snprintf, diff_time the calendar against
 # gmtime_r, timegm and strftime, model_hashmap the hashmap against a plain
 # model and its invariants, fuzz_readline the reader against its input
-# split by hand, and fuzz_inflate the decoder against zlib. A job fails
+# split by hand, fuzz_inflate the decoder against zlib, and
+# diff_substring lc_string_find_substring against memmem. A job fails
 # when an input crashes, trips ASan or UBSan, or makes its target report a
 # difference from its oracle: its annotation names the target and the
 # failure's first line, and the job's artifact holds the inputs that

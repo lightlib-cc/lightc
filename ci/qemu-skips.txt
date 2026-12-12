@@ -9,10 +9,12 @@
 # named as test_async, a regress program as regress/async-1.
 
 # qemu-user has no io_uring, so every test in these suites skips, one SKIP:
-# line each. Adding a test to either suite adds one here. The job's
-# LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh lets them skip every test.
-test_async      15
-test_lightio    14
+# line each, but test_lightio's test of a process whose TLS keys are all
+# taken, which needs none. Adding a test that needs io_uring to either suite
+# adds one here. The job's LIGHTC_TEST_ALLOW_SKIP names both, so tests/run.sh
+# lets them skip every test.
+test_async      17
+test_lightio    16
 
 # The tmpfs mount case: unshare(CLONE_NEWUSER) fails in a threaded process,
 # and qemu-user runs threads of its own. The fchmodat case's check of the
@@ -35,7 +37,7 @@ test_syscall    6
 # cpu.h, whose calls are lc_cpu_count_available's sched_getaffinity, mmap
 # and munmap. The twenty-fifth, that every covered function has a case,
 # needs no filter and runs.
-test_index      24
+test_index      25
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
@@ -44,15 +46,16 @@ test_index      24
 test_probe      6
 
 # qemu-user 8.2, which this job runs, has no openat2 and answers it with
-# ENOSYS, so test_openat's seven tests that need openat2 skip, and its test
-# of lc_openat_in without openat2 runs against qemu's own ENOSYS, with no
-# filter. Its test of a filter's EPERM skips, as qemu-user runs no seccomp
-# filter, and so does its test of bind and tmpfs mounts in a user
-# namespace, as unshare(CLONE_NEWUSER) fails in qemu-user's threaded
-# process: 9. A later qemu-user, as 11.1, passes openat2 to the host, and
-# there 3 skip: the ENOSYS test then has no ENOSYS to meet, and the two
-# others.
-test_openat     9
+# ENOSYS, so test_openat's fourteen tests that need openat2 skip, four of
+# them lc_directory_create_all_at's in a root and the walk's with
+# LC_WALK_IN_ROOT, and its test of lc_openat_in without openat2 runs
+# against qemu's own ENOSYS, with no filter. Its test of a filter's EPERM
+# skips, as qemu-user runs no seccomp filter, and so does its test of bind
+# and tmpfs mounts in a user namespace, as unshare(CLONE_NEWUSER) fails in
+# qemu-user's threaded process: 16. A later qemu-user, as 11.1, passes
+# openat2 to the host, and there 3 skip: the ENOSYS test then has no
+# ENOSYS to meet, and the two others.
+test_openat     16
 
 # test_random stands in for a sandbox that refuses getrandom with a seccomp
 # filter, which answers it with EPERM, ENOSYS or errno 0, so its three tests
@@ -90,12 +93,19 @@ test_spawn      5
 # every test.
 test_sandbox    12
 
-# test_userns's tests that map children in new user namespaces, and the one
-# that runs a program as pid 1 in a sandbox of tests/sandbox.h, skip, as
-# qemu-user's clone refuses the namespace flags: seven, one SKIP: line
-# each. Its six tests of lc_userns_set_maps's checks make no namespace and
-# run, so the suite needs no place in the job's LIGHTC_TEST_ALLOW_SKIP.
-test_userns     7
+# test_userns's tests that map children in new user namespaces, the one
+# that runs a program as pid 1 in a sandbox of tests/sandbox.h, and the one
+# that mounts a tmpfs on /proc in a sandbox, whose files the call refuses
+# as not procfs's, skip, as qemu-user's clone refuses the namespace flags:
+# eight, one SKIP: line each. Its six tests of lc_userns_set_maps's checks
+# make no namespace and run, so the suite needs no place in the job's
+# LIGHTC_TEST_ALLOW_SKIP. Of lc_userns_set_maps_pidfd's, the five that
+# map children through a pidfd, the one that mounts files that are not
+# procfs's in a sandbox and the one that maps a child through the /proc of
+# the pid namespace above a sandbox's skip too, seven more; its three that
+# take a reaped child's pidfd, fds that are no pidfd and the read of a
+# pidfd's fdinfo make no namespace and run.
+test_userns     15
 
 # test_netlink makes and changes interfaces in a network namespace of its
 # own, in a sandbox of tests/sandbox.h, whose user namespace qemu-user's
@@ -116,13 +126,33 @@ test_mount      9
 
 # test_time's test that sees the boot clock run ahead of the monotonic one
 # in a time namespace, which a user namespace of its own lets it make, and
-# its test that gives lc_process_start_time stat lines of its own, on a
-# tmpfs mounted on /proc in a sandbox of tests/sandbox.h, skip, as
-# qemu-user's clone refuses the namespace flags: two. Its other tests run:
-# qemu-user writes /proc/self/stat itself, with a start time, but leaves a
-# child's /proc/<pid>/stat to the host's kernel, so the start time of a
-# child named ") (" is read from the line the kernel writes.
+# its test that gives lc_process_start_time stat files that are not
+# procfs's, over the caller's and on a tmpfs mounted on /proc, in a
+# sandbox of tests/sandbox.h, skip, as qemu-user's clone refuses the
+# namespace flags: two. Its other tests run. qemu-user fills a stat file
+# of its own, of tmpfs's magic number, for an open of the path
+# /proc/self/stat or /proc/<own pid>/stat, but lc_process_start_time
+# opens "self/stat" or "<pid>/stat" relative to an fd of /proc, which it
+# leaves to the host's procfs, as it does a child's stat file. The test of
+# the caller's own start time checks by the same path that the file is
+# procfs's, and would skip where it is not.
 test_time       2
+
+# test_pie runs the suite again under a seccomp filter that refuses or
+# kills at mprotect, to see that a static PIE makes one before main and a
+# static executable none; qemu-user runs no guest's filter, so that test
+# skips: one. Its other tests run, its runs of the suite again with the
+# job's binfmt_misc handler.
+test_pie        1
+
+# test_standard_fds's three tests that make /dev/null and /dev/full
+# something else, a device of other numbers, a regular file and a symlink,
+# do so in sandboxes of tests/sandbox.h, whose user namespace qemu-user's
+# clone refuses, and its two that install a seccomp filter skip as
+# qemu-user runs no guest's filter: five, one SKIP: line each. Its other
+# tests of lc_start_standard_fds, on stacks it builds, run, so the suite
+# needs no place in the job's LIGHTC_TEST_ALLOW_SKIP.
+test_standard_fds 5
 
 # The regress programs of the async ring's and lightio's defects need
 # io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so
@@ -164,6 +194,50 @@ regress/lio-2                    6
 # faultinject mode, which this job does not build.
 regress/xm-destroy-inflight-unmap 3
 regress/LIO-shutdown-leak        2
+
+# SEC-fs-1's one test, of a plain write in a root at a FIFO, needs
+# openat2, which qemu-user 8.2 answers with ENOSYS, so it skips: one, the
+# whole program, which the qemu job's LIGHTC_TEST_ALLOW_SKIP names for it.
+# Every test of that fix needs openat2, as a write in a root without it
+# fails closed. A later qemu-user, as 11.1, passes openat2 to the host,
+# and there it runs.
+regress/SEC-fs-1                 1
+
+# SEC-fs-2's five tests, each of lc_directory_create_all_at in a root, and
+# SEC-fs-3's two, each of a walk with LC_WALK_IN_ROOT, need openat2, which
+# qemu-user 8.2 answers with ENOSYS, so each skips, and so does each
+# program as a whole, which the qemu job's LIGHTC_TEST_ALLOW_SKIP names
+# for both. Every test of the fix needs openat2: without it either call
+# fails closed, and there is nothing to check. A later qemu-user, as 11.1,
+# passes openat2 to the host, and there they run.
+regress/SEC-fs-2                 5
+regress/SEC-fs-3                 2
+
+# SEC-startup-1's seven tests and SEC-startup-2's one each need a seccomp
+# filter that refuses close_range, which qemu-user does not run, or a
+# sandbox of tests/sandbox.h, whose namespace flags its clone refuses, or
+# both, and SEC-fs-12's two tests a sandbox, so every test of each skips,
+# one SKIP: line each, and the job's LIGHTC_TEST_ALLOW_SKIP names all
+# three. The native aarch64 jobs run them.
+regress/SEC-startup-1            7
+regress/SEC-startup-2            1
+regress/SEC-fs-12                2
+
+# SEC-fs-6's three tests each run in a sandbox of tests/sandbox.h, whose
+# namespace flags qemu-user's clone refuses, so each skips, one SKIP: line
+# each, and the job's LIGHTC_TEST_ALLOW_SKIP names it. The native aarch64
+# jobs run them.
+regress/SEC-fs-6                 3
+
+# SEC-parsers-3's nine tests each check the answers of a substring search
+# and then hold its CPU time to a bound, linear in the haystack and the
+# needle. Under qemu-user that time is the emulator's as much as the
+# search's, which the program tells by CLONE_VFORK, made a fork there, so
+# each test skips its bound once the answers are checked: nine, one SKIP:
+# line each, every test of the program, and the job's
+# LIGHTC_TEST_ALLOW_SKIP names it. The native aarch64 jobs hold it to the
+# bound.
+regress/SEC-parsers-3            9
 
 # qemu-user 8.2 hangs the child of a fork made while another thread was
 # starting one, at the child's first thread start, and HEAP-fork-locks

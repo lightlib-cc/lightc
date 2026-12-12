@@ -93,6 +93,32 @@ static void bench_find_substring(bench_state *b) {
     }
 }
 
+/*
+ * The worst input of the search lightc had before 0.2.2: a haystack of
+ * 1 MiB of 'a's and a needle of 4 KiB of 'a's that ends in a 'b', found
+ * nowhere, for which it compared some 4 billion bytes. The search is
+ * linear in both now; this prints its time, to set beside another
+ * library's memmem on the same machine. It is called through a pointer the
+ * compiler cannot see through: the function is pure, and with the same
+ * arguments in each iteration its calls could be made one.
+ */
+static char worst_haystack[1 << 20];
+static char worst_needle[4096];
+
+static int64_t (*volatile find_substring)(const char *, size_t, const char *, size_t) =
+    lc_string_find_substring;
+
+static void bench_find_substring_worst(bench_state *b) {
+    lc_bytes_fill(worst_haystack, 'a', sizeof worst_haystack);
+    lc_bytes_fill(worst_needle, 'a', sizeof worst_needle);
+    worst_needle[sizeof worst_needle - 1] = 'b';
+    for (int64_t i = 0; i < b->iterations; i++) {
+        volatile int64_t pos = find_substring(worst_haystack, sizeof worst_haystack,
+                                              worst_needle, sizeof worst_needle);
+        (void)pos;
+    }
+}
+
 int main(int argc, char **argv, char **envp) {
     (void)argc; (void)argv; (void)envp;
 
@@ -113,6 +139,7 @@ int main(int argc, char **argv, char **envp) {
     BENCH_SUITE("string: search");
     BENCH_RUN("find_byte (at end)",     bench_find_byte_end);
     BENCH_RUN("find_substring (200B)",  bench_find_substring);
+    BENCH_RUN("find_substring worst 1M/4K", bench_find_substring_worst);
 
     return 0;
 }

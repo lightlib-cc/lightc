@@ -195,8 +195,8 @@ typedef struct {
  *
  * Neither function allocates or touches any state of lightc's:
  * lc_proc_path makes no system call, and lc_process_start_time makes
- * openat, read and close, on some 1.1 KiB of the caller's stack, so a
- * signal handler and the child of a raw clone can call both.
+ * openat, fstatfs, read and close, on some 1.5 KiB of the caller's stack,
+ * so a signal handler and the child of a raw clone can call both.
  */
 
 /*
@@ -242,6 +242,23 @@ typedef struct {
  * the file, which hold field 22 whatever the name, of fewer than 64 bytes,
  * and parses no byte past what it read.
  *
+ * It reads the stat file of the procfs mounted at /proc, and no other: it
+ * opens /proc itself, without following a symlink, and checks with one
+ * fstatfs that it is procfs; then it opens "<pid>/stat", or "self/stat",
+ * relative to that fd, so that the path resolves inside that procfs, and
+ * checks the file's fd too, against a mount over it. A /proc that is a
+ * plain directory, a symlink or of another filesystem, such as a
+ * container's root holds before procfs is mounted on it, counts as one
+ * that is not mounted, whatever it holds: a stat file of its owner's, or a
+ * symlink self or <pid> into a procfs mounted elsewhere, which would name
+ * another process. The open has O_NONBLOCK and O_NOCTTY, which change
+ * nothing of procfs's file, so that a FIFO or a terminal mounted over it
+ * is refused at once.
+ *
+ * Where an emulator, as qemu-user, puts a file of its own in place of the
+ * caller's stat file at that path, which is not procfs's, the call gives
+ * LC_ERR_SRCH for the caller.
+ *
  * Errors, with value 0:
  *   LC_ERR_INVAL   pid is below 0; no system call is made.
  *   LC_ERR_SRCH    /proc has no process pid: it has been reaped, or never
@@ -249,14 +266,18 @@ typedef struct {
  *                  is gone, and ESRCH for the read of one reaped after the
  *                  open: both are LC_ERR_SRCH. A /proc mounted with
  *                  hidepid=invisible gives it too, for another user's
- *                  process, as does a /proc that is not mounted.
+ *                  process, as does a /proc that is not mounted or that
+ *                  counts as not mounted, and a stat file that is not
+ *                  procfs's, as above.
  *   LC_ERR_BADMSG  what it read is no stat line: it has no ')', or fewer
  *                  than 22 fields, or a field 22 that is not a number from
  *                  0 to INT64_MAX, as lc_parse_uint64 of <lightc/parse.h>
  *                  reads one, followed by a space or a newline.
- *   any other      that of the open or the read, such as LC_ERR_PERM for
- *                  another user's process where /proc is mounted with
- *                  hidepid=noaccess, or LC_ERR_MFILE.
+ *   any other      that of an open, an fstatfs or the read, such as
+ *                  LC_ERR_PERM for another user's process where /proc is
+ *                  mounted with hidepid=noaccess, LC_ERR_MFILE, or the
+ *                  errno a seccomp filter gives fstatfs, as the call reads
+ *                  nothing it could not check.
  */
 [[nodiscard]] lc_result lc_process_start_time(int32_t pid);
 
@@ -281,11 +302,31 @@ typedef struct {
  * It makes close_range, from Linux 5.9. Where that gives ENOSYS or EPERM,
  * which the kernel never gives for it and a seccomp filter does, or
  * EINVAL for LC_CLOSE_RANGE_CLOEXEC, which Linux 5.10 lacks, it does the
- * same to each fd of the range that /proc/self/fd lists, and where /proc
- * cannot be opened, as before it is mounted, to each fd of the range
- * below the soft limit of RLIMIT_NOFILE, one call each: an fd above that
- * limit, opened before it was lowered, is then left open. With
- * LC_CLOSE_RANGE_UNSHARE these make unshare(CLONE_FILES) first.
+ * same to each fd of the range that /proc/thread-self/fd lists: the
+ * calling thread's own table, the one it shares with other threads, or the
+ * one LC_CLOSE_RANGE_UNSHARE has just given it. It reads that listing in
+ * the procfs mounted at /proc and no other: it opens /proc itself, without
+ * following a symlink, and checks with one fstatfs that it is procfs, then
+ * opens "thread-self/fd" relative to it and checks that too. Where /proc
+ * cannot be opened, as before it is mounted, or counts as not mounted, as
+ * a plain directory, a symlink or another filesystem at /proc does, whose
+ * listing, or whose thread-self linked into a procfs mounted elsewhere,
+ * would not be the caller's table, or where an fstatfs fails, as under a
+ * filter that refuses it, it does the same to each fd of the range below
+ * the soft limit of RLIMIT_NOFILE, one call each: an fd above that limit,
+ * opened before it was lowered, is then left open. So where close_range
+ * and fstatfs are both refused, it makes a call for each fd below that
+ * limit. With LC_CLOSE_RANGE_UNSHARE these make unshare(CLONE_FILES)
+ * first.
+ *
+ * The listing is read again from its start after each read whose closes
+ * released an fd, until one releases none, so the call ends. That rests
+ * on close releasing the fd on every answer but EBADF, as Linux's close
+ * does, EINTR and EIO among them: EBADF, for an fd that another thread
+ * closed after the read, released nothing. A seccomp filter that fails
+ * close with another errno and closes nothing is outside this: the call
+ * would read the listing again for as long as it does. Marks release
+ * nothing, so with LC_CLOSE_RANGE_CLOEXEC the listing is read once.
  *
  * It allocates nothing and touches no state of lightc's, so the child of
  * a raw clone may call it.
@@ -305,11 +346,11 @@ typedef struct {
  * It makes one close_range for each run of fds between the listed ones,
  * finding each run with a pass over keep, so its cost grows with the
  * square of count. Where close_range is refused as lc_close_range says, it
- * does the same in one pass over /proc/self/fd, or one fd at a time below
- * RLIMIT_NOFILE where /proc cannot be opened. A helper that closes every
- * fd above 2 but a list is this with 0, 1 and 2 listed. It allocates
- * nothing and touches no state of lightc's, so the child of a raw clone
- * may call it.
+ * does the same to what /proc/thread-self/fd lists, or one fd at a time
+ * below RLIMIT_NOFILE where /proc cannot be opened or counts as not
+ * mounted, as lc_close_range does. A helper that closes every fd above 2
+ * but a list is this with 0, 1 and 2 listed. It allocates nothing and
+ * touches no state of lightc's, so the child of a raw clone may call it.
  */
 [[nodiscard]] lc_result lc_close_all_except(const int32_t *keep, size_t count, uint32_t flags);
 
