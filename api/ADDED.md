@@ -7,16 +7,16 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
-| 0.2.2 | not out yet | 20299 | 4 | 7 | 0 |
+| 0.2.2 | 2026-12-12 | 20299 | 4 | 7 | 0 |
 | 0.2.1 | 2026-12-04 | 20199 | 3 | 11 | 2 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
 | All | | | 104 | 242 | 51 |
 
-## 0.2.2, not out yet
+## 0.2.2, 2026-12-12
 
-What the tree has added since 0.2.1. Until 0.2.2 is out, its macros may still change.
+What 0.2.2 added to 0.2.1.
 
 | Macro | Name | Header | Purpose |
 | --- | --- | --- | --- |
