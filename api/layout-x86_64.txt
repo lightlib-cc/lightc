@@ -1,3 +1,10 @@
+lc_allocator size 16 align 8
+lc_allocator.kind offset 0 size 4: uint32_t
+lc_allocator.context offset 8 size 8: void *
+lc_allocator_buffer size 24 align 8
+lc_allocator_buffer.base offset 0 size 8: uint8_t *
+lc_allocator_buffer.capacity offset 8 size 8: size_t
+lc_allocator_buffer.used offset 16 size 8: size_t
 lc_arena size 48 align 8
 lc_arena.base offset 0 size 8: uint8_t *
 lc_arena.capacity offset 8 size 8: size_t

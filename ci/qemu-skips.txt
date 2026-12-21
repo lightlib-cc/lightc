@@ -36,8 +36,9 @@ test_syscall    6
 # make no system call or only end the process, are among them, and so is
 # cpu.h, whose calls are lc_cpu_count_available's sched_getaffinity, mmap
 # and munmap. The twenty-fifth, that every covered function has a case,
-# needs no filter and runs.
-test_index      25
+# needs no filter and runs. allocator.h, covered from 0.2.3, adds one more
+# that skips: 26.
+test_index      26
 
 # test_probe stands in for a kernel without a feature with a seccomp filter,
 # so its six tests that install one skip. The other three run: the probes'
@@ -153,6 +154,12 @@ test_pie        1
 # tests of lc_start_standard_fds, on stacks it builds, run, so the suite
 # needs no place in the job's LIGHTC_TEST_ALLOW_SKIP.
 test_standard_fds 5
+
+# test_allocator and test_allocator_pages each check under a seccomp filter
+# that a buffer allocator makes no system call, and that the filter kills
+# one that does; qemu-user runs no guest's filter, so both tests skip.
+test_allocator       2
+test_allocator_pages 2
 
 # The regress programs of the async ring's and lightio's defects need
 # io_uring, and async-1 seccomp too, and LOG-ts-uninit needs seccomp, so

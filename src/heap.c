@@ -1,4 +1,5 @@
 #include <lightc/heap.h>
+#include <lightc/allocator.h>  /* lc_allocator_heap, at the end of this file */
 #include <lightc/memory.h>
 #include <lightc/syscall.h>
 #include <lightc/string.h>
@@ -3017,4 +3018,37 @@ size_t lc_heap_trim(size_t keep_bytes) {
     uint32_t count = large_cache_evict(LARGE_CACHE_SIZE, keep_bytes, evicted);
     heap_lock_release(&large_cache_lock);
     return given + large_cache_unmap(evicted, count);
+}
+
+/* --- The heap kind of <lightc/allocator.h> (B.9) ---
+ *
+ * lc_allocator_heap is here, not in allocator.c, so that a program that
+ * makes an allocator of the heap links heap.o through it, while
+ * allocator.c reaches the heap only through weak references, and a
+ * program that uses only pages or a buffer links no heap.o. */
+
+lc_allocator lc_allocator_heap(void) {
+    return (lc_allocator){ .kind = LC_ALLOCATOR_HEAP, .context = NULL };
+}
+
+/* Check that `ptr` is a live block of the heap of `size` bytes, as its
+ * header says, and trap when it is not: lc_allocator_free and
+ * lc_allocator_reallocate call it before they free or resize a block of
+ * the heap kind, with the size their caller gave, in every build, release
+ * too, where lc_heap_free checks no magic. A header that an overflow or a
+ * forged pointer made rarely holds both the magic and the size the caller
+ * knows. A block freed already fails it only in builds with
+ * LC_HEAP_DEBUG, which mark a freed header. No header declares it:
+ * src/allocator.c names it through a weak reference. */
+void lc_heap_check_block(const void *ptr, size_t size);
+void lc_heap_check_block(const void *ptr, size_t size) {
+    const lc_heap_header *header =
+        (const lc_heap_header *)((const uint8_t *)ptr - HEADER_SIZE);
+    if (size == 0) size = 1;   /* as lc_heap_allocate keeps a size of 0 */
+    if (__builtin_expect(header->magic != HEAP_MAGIC || header->size != size, 0)) {
+        static const char message[] =
+            "lightc: heap block freed or resized with a size its header does not have\n";
+        lc_kernel_write_bytes(2, message, sizeof message - 1);
+        __builtin_trap();
+    }
 }

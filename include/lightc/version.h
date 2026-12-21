@@ -10,7 +10,7 @@
  */
 #define LC_VERSION_MAJOR 0
 #define LC_VERSION_MINOR 2
-#define LC_VERSION_PATCH 2
+#define LC_VERSION_PATCH 3
 
 /* The version as one integer: major * 10000 + minor * 100 + patch. */
 [[gnu::const]]
@@ -182,5 +182,8 @@ __asm__(".pushsection .lightc_abi,\"\",%progbits\n\t"
 #define LC_HAS_FILE_READ_ALL_AT                      20299
 #define LC_HAS_DIRECTORY_CREATE_ALL_AT               20299
 #define LC_HAS_USERNS_SET_MAPS_PIDFD                 20299
+
+/* 0.2.3 */
+#define LC_HAS_ALLOCATOR                             20399
 
 #endif /* LIGHTC_VERSION_H */

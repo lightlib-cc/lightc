@@ -1,3 +1,17 @@
+lightc/allocator.h: typedef enum { LC_ALLOCATOR_ARENA = 2, ... } lc_allocator_kind;
+lightc/allocator.h: typedef enum { LC_ALLOCATOR_BUFFER = 4, ... } lc_allocator_kind;
+lightc/allocator.h: typedef enum { LC_ALLOCATOR_HEAP = 1, ... } lc_allocator_kind;
+lightc/allocator.h: typedef enum { LC_ALLOCATOR_PAGES = 3, ... } lc_allocator_kind;
+lightc/allocator.h: typedef struct { ... } lc_allocator;
+lightc/allocator.h: [[nodiscard]] lc_result_ptr lc_allocator_allocate(lc_allocator allocator, size_t size, size_t alignment);
+lightc/allocator.h: [[nodiscard]] lc_result_ptr lc_allocator_allocate_zeroed(lc_allocator allocator, size_t size, size_t alignment);
+lightc/allocator.h: typedef struct { ... } lc_allocator_buffer;
+lightc/allocator.h: void lc_allocator_free(lc_allocator allocator, void *ptr, size_t size);
+lightc/allocator.h: [[gnu::const]] static inline lc_allocator lc_allocator_from_arena(lc_arena *arena);
+lightc/allocator.h: lc_allocator lc_allocator_from_buffer(lc_allocator_buffer *buffer, void *memory, size_t size);
+lightc/allocator.h: lc_allocator lc_allocator_heap(void);
+lightc/allocator.h: [[gnu::const]] static inline lc_allocator lc_allocator_pages(void);
+lightc/allocator.h: [[nodiscard]] lc_result_ptr lc_allocator_reallocate(lc_allocator allocator, void *ptr, size_t old_size, size_t new_size, size_t alignment);
 lightc/assert.h: void lc_panic_at(const char *file, int line, const char *message) __attribute__((noreturn, cold));
 lightc/async.h: uint32_t lc_async_flush(lc_async_ring *ring);
 lightc/async.h: [[nodiscard]] lc_result lc_async_flush_ex(lc_async_ring *ring);

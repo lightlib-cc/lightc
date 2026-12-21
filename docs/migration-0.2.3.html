@@ -1,0 +1,280 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Migrating to 0.2.3 · lightc</title><script src="https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/tern.js"></script>
+
+:::meta
+description: Moving a program from lightc 0.2.2 to 0.2.3 — nothing to change but a name a program defined itself and a seccomp filter of a program that calls the new functions; what was added: <lightc/allocator.h>, an allocator a library can be handed, of the heap, an arena, pages or a buffer, which the program chooses, with its LC_HAS_ feature macro. Every line that changed in api/ since 0.2.2 has an entry.
+:::
+
+:::use
+https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/themes/github.css
+https://cdn.jsdelivr.net/gh/OzkrAC/tern@0.4/addons/code.js
+lightc-docs.js
+docs.css
+:::
+
+::site-nav
+
+# Migrating to 0.2.3 {#top}
+
+{.brief}
+From lightc 0.2.2 to 0.2.3, a release of 0.2 that, like 0.2.1 and 0.2.2, comes out before 0.2.0. It adds one header, `<lightc/allocator.h>`: an allocator a library can be handed, which the program chooses, of the heap, an arena, pages or a buffer of the program's own, with an `LC_HAS_` macro. Nothing else changed: no declaration of 0.2.2 changed, no function of 0.2.2 behaves differently or makes another system call, and the ABI tag is still `lc_abi_0_2`. The API sections cover every line that differs between the snapshots `api/v0.2.2/` and `api/v0.2.3/`, and the macros, which the snapshots leave out. `CHANGELOG.md` gives the details.
+
+:::note
+0.2.3 follows 0.2.2, and like 0.2.1 and 0.2.2 comes out before 0.2.0, which will be 0.2.0-rc3 unchanged: a program on 0.2.1 moves to 0.2.2 by [Migrating to 0.2.2](migration-0.2.2.html) first, and one on rc3 or 0.2.0 reads [Migrating to 0.2.1](migration-0.2.1.html) before that.
+:::
+
+::toc
+
+## In short {#short}
+
+1. **Run `./configure` again, then build and install lightc again.** A `build.ninja` written by 0.2.2 builds no `allocator.o`, so its `liblightc.a` lacks the new functions, and it has none of the new suites. See [Building and testing](#build).
+2. **Rebuild with 0.2.3's headers; an object built with 0.2.2's still works.** No declaration, struct layout or inline function of 0.2.2 changed, and the ABI tag is the same. See [The ABI tag](#abi-tag).
+3. **Remove your own definitions of what lightc now defines**: the names of `<lightc/allocator.h>`, `LC_HAS_ALLOCATOR`, and `lc_allocator_heap` and `lc_heap_check_block`, which are in `heap.o`, so a program that defines either itself and allocates from the heap fails to link. See [Names that may clash](#clashes).
+4. **Allow the new functions' calls in a seccomp filter** built from `api/syscalls.tsv`, for a program that calls them. No function of 0.2.2 makes a call more or fewer. See [System calls](#syscalls).
+5. **Hand a library an allocator**: a library that keeps memory for its caller takes an `lc_allocator`, and the program chooses the heap, an arena, pages or a buffer. See [An allocator a library can be handed](#allocator).
+6. **Test for it with `LC_HAS_ALLOCATOR`** where a program must build against 0.2.2 and 0.2.3 both. See [The LC_HAS_ macros](#feature-macros).
+7. **Move your own allocator interface to lightc's.** See [For programs with helpers of their own](#own-helpers).
+
+## Changes that may need a code change {#breaking}
+
+### No declaration of 0.2.2 changed {#unchanged}
+
+The diff of the snapshots removes no line of any of their six files and changes none: every function, type and struct of 0.2.2 is declared and laid out as it was, every symbol of 0.2.2 is still defined, no row of `api/index.md` changed, and no function makes another system call. Of the headers of 0.2.2 only `<lightc/version.h>` changed, by its patch number and one macro ([Macros](#macros)). What can still ask for a change is a name that a program defined itself, and a seccomp filter in front of a program that calls the new functions ([System calls](#syscalls)).
+
+### Names that may clash {#clashes}
+
+0.2.3 adds names that a program built on 0.2.2 may have defined itself, and takes none away. Remove your own:
+
+- **Functions.** `lc_allocator_heap`, `lc_allocator_pages`, `lc_allocator_from_arena`, `lc_allocator_from_buffer`, `lc_allocator_allocate`, `lc_allocator_allocate_zeroed`, `lc_allocator_reallocate` and `lc_allocator_free` in `<lightc/allocator.h>`. A file that includes the header and declares one of these otherwise does not compile. `lc_allocator_pages` and `lc_allocator_from_arena` are static inline functions of the header, with no symbol. Of the other six, `lc_allocator_heap` is in `heap.o`, so a program that defines it itself and allocates from the heap fails to link, with a multiple definition; the other five are in `allocator.o`, and one defined by the program clashes once the program calls another of them.
+- **Types and enumerators.** `lc_allocator`, `lc_allocator_buffer` and `lc_allocator_kind`, with `LC_ALLOCATOR_HEAP`, `LC_ALLOCATOR_ARENA`, `LC_ALLOCATOR_PAGES` and `LC_ALLOCATOR_BUFFER`, in a file that includes `<lightc/allocator.h>`, which no other header of lightc includes.
+- **Macros.** `LC_HAS_ALLOCATOR`, which `<lightc/version.h>` and every lightc header that includes it define, and `LIGHTC_ALLOCATOR_H`, the new header's include guard. A program that defined a macro of one of these names itself gets a redefinition warning, or a different value. [Macros](#macros) lists them.
+- **Symbols that no header declares.** `liblightc.a` now defines `lc_heap_check_block`, in `heap.o` ([Symbols](#symbols)). A program must not define a symbol of this name: one that does and allocates from the heap fails to link.
+
+## Struct layouts {#layouts}
+
+No struct of 0.2.2 changed. Two are added, the same on both arches, and each line of the layout files that is new is theirs ([Types](#types)):
+
+| Struct | Size, alignment | Fields |
+|---|---|---|
+| `lc_allocator` | 16, 8 | `kind`, a `uint32_t` at 0; `context`, a `void *` at 8 |
+| `lc_allocator_buffer` | 24, 8 | `base`, a `uint8_t *` at 0; `capacity`, a `size_t` at 8; `used`, a `size_t` at 16 |
+
+## The ABI tag {#abi-tag}
+
+The version is 0.2.3: `LC_VERSION_PATCH` is 3, `lc_version()` gives 203, and `lightc.pc`'s Version is 0.2.3. The ABI tag is still `lc_abi_0_2`, as it follows the major and minor version only, so an object compiled against 0.2.2's headers links with 0.2.3's `liblightc.a` and runs as it did with 0.2.2's: no declaration, inline function or struct of 0.2.2's headers changed, and no code of 0.2.2's library. What such an object lacks is what 0.2.3's headers add. Build everything with 0.2.3 all the same.
+
+## Behaviour changes {#behaviour}
+
+None. No source of the library of 0.2.2 changed but `src/heap.c`, which gained an include of `<lightc/allocator.h>` and, at its end, `lc_allocator_heap` and `lc_heap_check_block`, and no other change; `src/allocator.c` is new. A program that calls none of the new functions links the same objects of `liblightc.a` as with 0.2.2, and with `lightc.pc`'s `--gc-sections` none of the new code. `CHANGELOG.md` lists no fix.
+
+## System calls {#syscalls}
+
+`api/syscalls.tsv` gives every system call each function can make, for a seccomp filter built from it. It gains 24 lines and loses none, all of them the new functions': no function of 0.2.2 makes a call it did not, and none makes one fewer, so a filter built from 0.2.2's file needs only these, for a program that calls them, on both arches:
+
+| Functions | Calls | Why |
+|---|---|---|
+| `lc_allocator_allocate`, `lc_allocator_allocate_zeroed`, `lc_allocator_reallocate`, `lc_allocator_free` | `exit_group`, `futex`, `madvise`, `mmap`, `munmap`, `write` | The heap kind's calls are those of `lc_heap_allocate` and its kin, which each of the four names; the pages kind's `mmap` and `munmap` map a block, and unmap it or the pages that a shrink or an alignment above a page leaves over; and a trap writes its line to fd 2 first. The arena and buffer kinds make none. |
+| `lc_allocator_heap`, `lc_allocator_pages`, `lc_allocator_from_arena`, `lc_allocator_from_buffer` | none | Each makes an `lc_allocator`; `lc_allocator_from_buffer` also sets the buffer's state. |
+
+`api/syscalls.tsv` lists a function's calls for every kind at once. Called with allocators of the arena and buffer kinds only, the four make none of these but the `write` of a trap's line; `test_allocator` and `test_allocator_pages` check that a buffer allocator makes no system call under a filter that allows only `exit`. `test_index` runs each of the eight under a filter of just its calls above, the four operations on all four kinds.
+
+## Added {#added}
+
+One header, `<lightc/allocator.h>`, with an include guard of its own ([Macros](#macros)).
+
+### An allocator a library can be handed {#allocator}
+
+A library that keeps memory for its caller, as a container does, called `lc_heap_allocate` in 0.2.2, so a program with no heap, or one that allocates from an arena, could not use it. In 0.2.3 such a library takes an `lc_allocator` from its caller, keeps a copy, and makes every allocation through it, so the program chooses where the memory comes from. There are four kinds, all lightc's own:
+
+| Kind | Made by | The memory | Its free |
+|---|---|---|---|
+| `LC_ALLOCATOR_HEAP` | `lc_allocator_heap()` | The heap of `<lightc/heap.h>`, aligned to 16 at most | Frees the block, after it checks the size and the block's magic against the heap's header, and traps where they differ, release builds too |
+| `LC_ALLOCATOR_ARENA` | `lc_allocator_from_arena(&arena)` | An `lc_arena` of `<lightc/memory.h>`, any alignment | Nothing: `lc_arena_reset` or `lc_arena_destroy` frees every block at once |
+| `LC_ALLOCATOR_PAGES` | `lc_allocator_pages()` | A mapping of its own for each block, of the pages `lc_allocate_pages` gives, aligned to `LC_PAGE_SIZE` at least | Unmaps the pages that the block's size takes |
+| `LC_ALLOCATOR_BUFFER` | `lc_allocator_from_buffer(&buffer, memory, size)` | The caller's `size` bytes at `memory`, from the start, any alignment, with no system call; its state is in the `lc_allocator_buffer` | Nothing: setting `buffer.used` to 0 frees every block at once |
+
+- **An `lc_allocator` is a kind and a context, 16 bytes**, to copy into the struct of what keeps it and to pass by value. It holds no function pointer: each call switches on the kind and calls that kind's code directly, so a program cannot bring an allocator of its own. A kind lightc does not have, a zeroed `lc_allocator` among them, or a context that does not fit its kind, as an allocator that memory corruption overwrote may hold, stops the program with a trap, SIGILL on x86_64 and SIGTRAP on aarch64. Make one with the four functions above.
+- **Every allocate takes an alignment**, a power of two, else `LC_ERR_INVAL`. The heap gives 16 at most and refuses more with `LC_ERR_INVAL`; the other kinds take any. No room, or no memory, gives `LC_ERR_NOMEM`.
+- **Every reallocate and free takes the block's size**, the one it was allocated or last reallocated with, so no kind keeps a header in front of a block: the library keeps the size, as a container keeps its capacity. A size of 0 is taken as 1, as a size and as an old size. Freeing `NULL` does nothing, and reallocating `NULL` allocates.
+- **What the size is checked against.** The heap checks it against its own header, with the block's magic, and traps where they differ, in every build; a block freed already fails the check only in a library built without `NDEBUG`, which marks a freed header. The other kinds have no header: pages trap only for a pointer that is not at the start of a page, and unmap the count of pages the size gives; the arena and the buffer trap for a block that is not all inside their memory.
+- **Reallocate keeps the block's first bytes**, as many as both sizes have, and may move it: use the pointer it returns. On failure the block is untouched and still allocated. The arena and the buffer grow or shrink the block allocated last in place where there is room; pages shrink in place, unmapping the pages the block no longer needs.
+- **No heap where none is used.** `lc_allocator_heap` is in `heap.o`, and `allocator.o` reaches the heap through weak references only, so a program that uses only pages, an arena or a buffer links no `heap.o`. An allocator of the heap kind made by hand in such a program traps at its first use.
+- **Who may call.** An allocator may be used where its kind may: the heap kind's calls are heap calls, which no signal handler and no child of a raw clone may make, and the heap is safe between threads; the arena and buffer kinds change their state with no lock, one thread at a time; the pages kind keeps no state.
+
+A library, here a stack of values that grows:
+
+```c
+#include <lightc/allocator.h>
+
+typedef struct {
+    lc_allocator allocator;   /* a copy: a kind and a context, 16 bytes */
+    uint64_t    *values;
+    size_t       count, capacity;
+} stack;
+
+void stack_init(stack *s, lc_allocator allocator) {
+    *s = (stack){ .allocator = allocator };
+}
+
+[[nodiscard]] lc_result stack_push(stack *s, uint64_t value) {
+    if (s->count == s->capacity) {
+        size_t capacity = s->capacity != 0 ? s->capacity * 2 : 16;
+        if (capacity > SIZE_MAX / sizeof *s->values) return lc_err(LC_ERR_NOMEM);
+        /* The old size is the one the block was last given: 0 for none. */
+        lc_result_ptr grown = lc_allocator_reallocate(s->allocator, s->values,
+                                                      s->capacity * sizeof *s->values,
+                                                      capacity * sizeof *s->values,
+                                                      _Alignof(uint64_t));
+        if (lc_ptr_is_err(grown)) return lc_err(grown.error);
+        s->values = grown.value;
+        s->capacity = capacity;
+    }
+    s->values[s->count++] = value;
+    return lc_ok(0);
+}
+
+void stack_destroy(stack *s) {
+    lc_allocator_free(s->allocator, s->values, s->capacity * sizeof *s->values);
+    *s = (stack){ .allocator = s->allocator };
+}
+```
+
+And a program that hands it pages and a buffer of its own:
+
+```c
+#include <lightc/allocator.h>
+#include <lightc/format.h>
+#include <lightc/syscall.h>
+
+int main(int argc, char **argv, char **envp) {
+    (void)argc, (void)argv, (void)envp;
+
+    /* Pages: each block is a mapping of its own. */
+    stack big;
+    stack_init(&big, lc_allocator_pages());
+
+    /* A buffer of the program's: no system call at all. */
+    static uint8_t memory[4096];
+    lc_allocator_buffer buffer;
+    stack small;
+    stack_init(&small, lc_allocator_from_buffer(&buffer, memory, sizeof memory));
+
+    for (uint64_t i = 0; i < 100; i++)
+        if (lc_is_err(stack_push(&big, i)) || lc_is_err(stack_push(&small, i))) return 1;
+    LC_PRINT_LINE(STDOUT, small.count, " values in ", buffer.used, " bytes of the buffer");
+
+    stack_destroy(&small);   /* frees nothing: setting buffer.used to 0 frees all */
+    stack_destroy(&big);     /* unmaps its pages */
+    return 0;
+}
+```
+
+It prints `100 values in 1024 bytes of the buffer`: the small stack's block is the buffer's last, so it grows in place. Linked with `lightc.pc`'s flags, the program links no `heap.o`; `stack_init(&s, lc_allocator_heap())` would link it, and `lc_allocator_from_arena(&arena)` would take the memory from an arena.
+
+### Functions {#functions}
+
+Each is a new line of `decls.txt` and a new row of `api/index.md`, and each but `lc_allocator_pages` and `lc_allocator_from_arena`, which are static inline, a new line of `symbols.txt`:
+
+| Functions | Header | What they do |
+|---|---|---|
+| `lc_allocator_heap`, `lc_allocator_pages`, `lc_allocator_from_arena` | `lightc/allocator.h` | The allocator of the heap, of pages, or of an arena. `lc_allocator_heap` is in `heap.o`, so a program that calls it links the heap; the other two are `[[gnu::const]]` inline functions. |
+| `lc_allocator_from_buffer` | `lightc/allocator.h` | The allocator of the `size` bytes at `memory`, which keeps its state in `buffer` and makes no system call. `NULL` memory, or memory whose end would wrap, gives an allocator with no room. |
+| `lc_allocator_allocate`, `lc_allocator_allocate_zeroed` | `lightc/allocator.h` | Allocate `size` bytes aligned to `alignment`, filled with zeros for the second, from `allocator`: `LC_ERR_NOMEM` when there is no room or the system has no memory, `LC_ERR_INVAL` for an alignment that is not a power of two, or above 16 on the heap. |
+| `lc_allocator_reallocate` | `lightc/allocator.h` | Resize the block at `ptr`, of `old_size` bytes, to `new_size` bytes aligned to `alignment`, keeping its first bytes; it fails as `lc_allocator_allocate` does, leaving the block as it was. |
+| `lc_allocator_free` | `lightc/allocator.h` | Free the block at `ptr`, of `size` bytes, to `allocator`; the arena and buffer kinds free nothing, and trap for a pointer outside their memory, and the heap traps for a size its header does not have. |
+
+`lc_allocator_allocate`, `lc_allocator_allocate_zeroed` and `lc_allocator_reallocate` are `[[nodiscard]]`. The four that make an allocator are clone-safe; the other four are not, as they reach the heap. The header's comments document them in full.
+
+### Types {#types}
+
+| Type | Header | What it is |
+|---|---|---|
+| `lc_allocator` | `lightc/allocator.h` | An allocator: its kind, an `lc_allocator_kind` in a `uint32_t`, and its context: the `lc_arena` of `LC_ALLOCATOR_ARENA`, the `lc_allocator_buffer` of `LC_ALLOCATOR_BUFFER`, and `NULL` for the heap and pages ([Struct layouts](#layouts)). |
+| `lc_allocator_buffer` | `lightc/allocator.h` | The state of an allocator of the buffer kind: the caller's memory, its size, and how much of it is handed out, from the start. It must outlive every allocator made over it. |
+| `lc_allocator_kind` | `lightc/allocator.h` | The kinds, an enum: `LC_ALLOCATOR_HEAP` 1, `LC_ALLOCATOR_ARENA` 2, `LC_ALLOCATOR_PAGES` 3 and `LC_ALLOCATOR_BUFFER` 4, each a line of `decls.txt`. 0 is none of them. |
+
+### Macros {#macros}
+
+The snapshots leave macros out. A diff of `gcc -dM -E` of every public header of 0.2.2 and 0.2.3, each header alone, on x86_64 and with `aarch64-linux-gnu-gcc`, the compiler's own macros left out, gives 2 new macros on each arch, the same on both, and none removed. One more changes at the release, the version's patch, which the release commit sets: 0.2.2's `#define LC_VERSION_PATCH 2` is `#define LC_VERSION_PATCH 3` in `<lightc/version.h>`, so `lc_version()` gives 203. No `SYS_` number was added, removed or changed on either arch.
+
+| Macro | Header | | Checked |
+|---|---|---|---|
+| `LC_HAS_ALLOCATOR` | `lightc/version.h`, and each header that includes it | 20399, the number of 0.2.3, of [The LC_HAS_ macros](#feature-macros). | lightc's own, listed so in `tests/abi_check.c` |
+| `LIGHTC_ALLOCATOR_H` | `lightc/allocator.h` | Its include guard, defined empty. | an include guard, with no value to check |
+
+### Symbols {#symbols}
+
+`symbols.txt` gives each global symbol `liblightc.a` defines, with its `nm` kind. Besides the six functions above that have a symbol, each a `T` line, it gains this one, which no header declares, so a program must not define a symbol of its name ([Names that may clash](#clashes)):
+
+| Symbol | Object | What it is |
+|---|---|---|
+| `T lc_heap_check_block` | `heap.o` | The heap kind's check, before a free or a reallocation, that a pointer is a block of the heap whose header has the size given; it traps where it is not. `allocator.o` names it through a weak reference. |
+
+It loses no line.
+
+## The LC_HAS_ macros {#feature-macros}
+
+`<lightc/version.h>` defines 105 `LC_HAS_` macros in 0.2.3: 0.2.2's 104, with the values and what they cover as in 0.2.2, and one for 0.2.3, 20399, the version as `lc_version()` gives it, 203, times 100, plus 99, as for a release. `api/features.txt` lists them, and `api/ADDED.md` gives each function's purpose. Every lightc header that includes `<lightc/version.h>` defines them, that is all but `<lightc/assert.h>`, `<lightc/result.h>`, `<lightc/syscall_table.h>` and the `syscall_nr.h` of each arch.
+
+| Macro | Value | Functions and types | Header |
+|---|---|---|---|
+| `LC_HAS_ALLOCATOR` | 20399 | `lc_allocator_heap`, `lc_allocator_pages`, `lc_allocator_from_arena`, `lc_allocator_from_buffer`, `lc_allocator_allocate`, `lc_allocator_allocate_zeroed`, `lc_allocator_reallocate`, `lc_allocator_free`, `lc_allocator`, `lc_allocator_buffer` | `lightc/allocator.h` |
+
+A library that must build against 0.2.2 and 0.2.3 takes the heap where there is no allocator to be handed, and drops that branch once it needs 0.2.3:
+
+```c
+#include <lightc/heap.h>                 /* and with it <lightc/version.h> */
+
+#ifdef LC_HAS_ALLOCATOR
+#include <lightc/allocator.h>
+typedef lc_allocator app_allocator;      /* 0.2.3 and later: the caller's */
+#define app_allocate(a, size)    lc_allocator_allocate((a), (size), 16)
+#define app_free(a, ptr, size)   lc_allocator_free((a), (ptr), (size))
+#else
+/* lightc 0.2.2: the heap, whatever the caller hands, until the library
+ * needs 0.2.3. */
+typedef struct { int unused; } app_allocator;
+#define app_allocate(a, size)    ((void)(a), lc_heap_allocate(size))
+#define app_free(a, ptr, size)   ((void)(a), (void)(size), lc_heap_free(ptr))
+#endif
+```
+
+- **0.2.2 defines its 104 macros and not this one**, so a test of it tells 0.2.3 from 0.2.2, and a test of one of the 104 holds in both.
+- **Test with `#ifdef`, `#ifndef` or `defined()`.** `#if LC_HAS_ALLOCATOR` works too, but `-Wundef` warns of it under 0.2.2, where the macro is not defined.
+- **`lc_allocator_kind` and its enumerators come with the header**, so `LC_HAS_ALLOCATOR` covers them too.
+- **Where a program must tell the release itself**, test the version, as `#if LC_VERSION_MAJOR * 10000 + LC_VERSION_MINOR * 100 + LC_VERSION_PATCH >= 203`, which 0.2.3 and later pass and 0.2.2 does not, or ask pkg-config: `pkg-config --atleast-version=0.2.3 lightc`.
+- **The macro of 20399 is fixed from 0.2.3 on.** A later minor version that removes a function or type it covers removes the macro too.
+
+[The LC_HAS_ macros](migration-0.2.2.html#feature-macros) in the guide to 0.2.2 lists 0.2.2's four, [the one to 0.2.1](migration-0.2.1.html#feature-macros) 0.2.1's three, and [the one to rc3](migration-0.2.0-rc3.html#feature-macros) rc3's 97.
+
+## For programs with helpers of their own {#own-helpers}
+
+Where the allocator does what a program or library carried itself, a checklist for moving to lightc's, with the test that tells whether the lightc a program is built with has it:
+
+| The program's own | lightc 0.2.3 | Test |
+|---|---|---|
+| A struct of function pointers, allocate, reallocate and free over a context, that its libraries take, or a library's hook to its caller's allocator | `lc_allocator`, a kind and a context with no function pointer, and the four operations; it holds only lightc's four kinds, so an allocator of the program's own stays its own. | `LC_HAS_ALLOCATOR` |
+| Its own bump allocator over a static buffer, to allocate with no system call | `lc_allocator_from_buffer`, its state an `lc_allocator_buffer`. | `LC_HAS_ALLOCATOR` |
+| Its own allocation from an `lc_arena` behind the interface its libraries take | `lc_allocator_from_arena`. | `LC_HAS_ALLOCATOR` |
+| Its own wrapper of `lc_allocate_pages` and `lc_free_pages` that keeps a block's count of pages | `lc_allocator_pages()`, whose free takes the size. | `LC_HAS_ALLOCATOR` |
+| Its own size in a header in front of each heap block, to check the size a free is given | The heap kind, which checks the size against the heap's own header, release builds too. | `LC_HAS_ALLOCATOR` |
+
+A program that calls none of the new functions sees nothing of 0.2.3 but its version.
+
+## Kernel {#kernel}
+
+lightc 0.2.3 still needs Linux 5.10 or later. The allocator adds a use of no system call or flag: its pages kind makes `mmap` and `munmap`, as `lc_allocate_pages` and `lc_free_pages` do, and its heap kind the heap's calls. `lc_probe_kernel` tests the same features as in 0.2.2, and [Kernel](contracts.html#kernel) is unchanged but for the version.
+
+## Building and testing {#build}
+
+- **Run `./configure` again.** ninja does not regenerate `build.ninja`, and one written by 0.2.2 builds no `allocator.o`, so its `liblightc.a` lacks the new functions, and has none of the new suites.
+- **Run `ninja install` again.** It installs `<lightc/allocator.h>` with the other headers, a `liblightc.a` with `allocator.o`, and the skill, whose `reference/` holds this release's `api/index.md`, `api/features.txt` and `api/syscalls.tsv`, and which now names the allocator. `lightc.pc` is as in 0.2.2 but for its Version.
+- **New suites and checks.** `test_allocator` runs the four operations on the four kinds, with sizes from 1 B to 1 MiB and alignments from 1 to 16, each kind's errors and traps, and the heap kind's trap for a size its header does not have, in every mode; `test_allocator_pages`, built from the same source, uses only pages, an arena and a buffer, and checks that it links no `heap.o` and that a heap allocator made by hand traps. Both check under a seccomp filter that a buffer allocator makes no system call, and that the filter kills one that does. `test_index` runs each function of the header under a filter of its calls. qemu-user runs no guest's filter, so `ci/qemu-skips.txt` gives 2 skips for each new suite and 26 for `test_index`.
+- **`ninja regress` gates no new program**: 0.2.3 fixes no defect.
+- **`tests/test.h` is unchanged since 0.2.2**, so a program built on a copy of it needs no change for 0.2.3.
+
+## How this page was made {#method}
+
+`sh tools/api-snapshot.sh -o api/v0.2.3` writes the snapshot of 0.2.3, and `diff -u api/v0.2.2/FILE api/v0.2.3/FILE`, for each of the six files that both snapshots hold, gives 67 changed lines, all added: 14 in `decls.txt`, 7 in `symbols.txt`, 24 in `syscalls.tsv`, 7 in each of `layout-x86_64.txt` and `layout-aarch64.txt`, and 8 rows in `index.md`. So no line is removed, and each added line is on this page by name: the declaration and the function of each new row in [Functions](#functions), each type and enumerator in [Types](#types), each struct and field in [Struct layouts](#layouts), the symbol in [Symbols](#symbols), and each new line of `syscalls.tsv` as the function and its call on one line, in [System calls](#syscalls). A script checked it, and a `-dM` diff of every public header of both releases, each header alone, on both arches, gave the macros; each new macro is on this page by name, and the changed one word for word. `api/features.txt` and `api/ADDED.md`, which no snapshot holds, gain the line of `LC_HAS_ALLOCATOR` and the section of 0.2.3, whose names are those of [the LC_HAS_ macros](#feature-macros). What a program must do for each entry of `CHANGELOG.md` is in [In short](#short).
+
+{.source}
+`CHANGELOG.md` gives every change of 0.2.3. [Migrating to 0.2.2](migration-0.2.2.html) gives the changes from 0.2.1, [Migrating to 0.2.1](migration-0.2.1.html) those from 0.2.0-rc3, or from 0.2.0, [Migrating to 0.2.0-rc3](migration-0.2.0-rc3.html) those from 0.2.0-rc2, [Migrating to 0.2.0-rc2](migration-0.2.0-rc2.html) those from 0.2.0-rc1, and [Migrating to 0.2.0-rc1](migration-0.2.0-rc1.html) those from 0.1.1. [Contracts](contracts.html) gives what a program can count on.

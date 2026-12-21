@@ -7,12 +7,30 @@ Every public function and type added to lightc since 0.1.1, by the release that 
 
 | Release | Date | Number | Macros | Functions | Types |
 | --- | --- | --- | --- | --- | --- |
+| 0.2.3 | 2026-12-21 | 20399 | 1 | 8 | 2 |
 | 0.2.2 | 2026-12-12 | 20299 | 4 | 7 | 0 |
 | 0.2.1 | 2026-12-04 | 20199 | 3 | 11 | 2 |
 | 0.2.0-rc3 | 2026-12-03 | 20003 | 12 | 18 | 9 |
 | 0.2.0-rc2 | 2026-12-01 | 20002 | 69 | 190 | 40 |
 | 0.2.0-rc1 | 2026-11-27 | 20001 | 16 | 16 | 0 |
-| All | | | 104 | 242 | 51 |
+| All | | | 105 | 250 | 53 |
+
+## 0.2.3, 2026-12-21
+
+What 0.2.3 added to 0.2.2.
+
+| Macro | Name | Header | Purpose |
+| --- | --- | --- | --- |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_allocate` | `lightc/allocator.h` | Allocate `size` bytes aligned to `alignment`, a power of two, from `allocator`. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_allocate_zeroed` | `lightc/allocator.h` | Allocate `size` bytes aligned to `alignment`, filled with zeros, from `allocator`; it fails as lc_allocator_allocate does. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_free` | `lightc/allocator.h` | Free the block at `ptr`, of `size` bytes, to `allocator`: the size it was allocated or last reallocated with. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_from_arena` | `lightc/allocator.h` | The allocator of `arena`, whose free does nothing: lc_arena_reset or lc_arena_destroy frees its blocks, all at once. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_from_buffer` | `lightc/allocator.h` | The allocator of the `size` bytes at `memory`, which keeps its state in `buffer` and makes no system call. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_heap` | `lightc/allocator.h` | The allocator of the heap, of <lightc/heap.h>. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_pages` | `lightc/allocator.h` | The allocator of pages: each block is a mapping of its own, of the pages lc_allocate_pages gives, which its free unmaps. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_reallocate` | `lightc/allocator.h` | Resize the block at `ptr`, of `old_size` bytes, to `new_size` bytes aligned to `alignment`, keeping its first bytes, as many as both sizes have. |
+| `LC_HAS_ALLOCATOR` | `lc_allocator` | `lightc/allocator.h` | Type: `typedef struct { ... } lc_allocator;` |
+| `LC_HAS_ALLOCATOR` | `lc_allocator_buffer` | `lightc/allocator.h` | Type: `typedef struct { ... } lc_allocator_buffer;` |
 
 ## 0.2.2, 2026-12-12
 

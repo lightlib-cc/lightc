@@ -68,6 +68,7 @@ release 0.2.0-rc2  2026-12-01
 release 0.2.0-rc3  2026-12-03
 release 0.2.1      2026-12-04
 release 0.2.2      2026-12-12
+release 0.2.3      2026-12-21
 
 # --- 0.2.0-rc1 ---
 
@@ -218,3 +219,7 @@ LC_HAS_COROUTINE_CONTEXT                    0.2.2      lc_coroutine_stack_map lc
 LC_HAS_FILE_READ_ALL_AT                     0.2.2      lc_file_read_all_at
 LC_HAS_DIRECTORY_CREATE_ALL_AT              0.2.2      lc_directory_create_all_at
 LC_HAS_USERNS_SET_MAPS_PIDFD                0.2.2      lc_userns_set_maps_pidfd
+
+# --- 0.2.3 ---
+
+LC_HAS_ALLOCATOR                            0.2.3      lc_allocator_heap lc_allocator_pages lc_allocator_from_arena lc_allocator_from_buffer lc_allocator_allocate lc_allocator_allocate_zeroed lc_allocator_reallocate lc_allocator_free lc_allocator lc_allocator_buffer
