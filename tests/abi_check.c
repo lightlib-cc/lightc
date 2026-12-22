@@ -651,6 +651,8 @@ X(LC_NETLINK_REPLY_SIZE) X(LC_NETLINK_NEST_MAX)                             \
     X(LC_HAS_FILE_READ_ALL_AT)                                              \
     X(LC_HAS_DIRECTORY_CREATE_ALL_AT)                                       \
     X(LC_HAS_USERNS_SET_MAPS_PIDFD)                                         \
+    /* <lightc/version.h>: 0.2.3's feature macros */                        \
+    X(LC_HAS_ALLOCATOR)                                                     \
     /* <lightc/digest.h>: the sizes of a SHA-256 digest, in bytes and in    \
      * hex digits */                                                        \
     X(LC_SHA256_BYTES) X(LC_SHA256_HEX)                                     \

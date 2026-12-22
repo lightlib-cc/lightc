@@ -237,4 +237,4 @@ Reset the cumulative counters. A no-op when statistics are disabled.
 :::
 
 {.source}
-Header `include/lightc/heap.h`; source `src/heap.c`. For bump allocation that is freed all at once, see the arena in `include/lightc/memory.h`.
+Header `include/lightc/heap.h`; source `src/heap.c`. For bump allocation that is freed all at once, see the arena in `include/lightc/memory.h`. For an allocator a library can be handed, which the program chooses, of this heap, an arena, pages or a buffer, see `include/lightc/allocator.h` and [Migrating to 0.2.3](migration-0.2.3.html#allocator).

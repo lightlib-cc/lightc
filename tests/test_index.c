@@ -34,6 +34,7 @@
  */
 
 #include "test.h"
+#include <lightc/allocator.h>
 #include <lightc/assert.h>
 #include <lightc/async.h>
 #include <lightc/coroutine.h>
@@ -1437,6 +1438,83 @@ static void case_lc_heap_trim(void) {
     (void)lc_heap_trim(0);
 }
 
+/* lightc/allocator.h: each kind's allocator is made before enter(), the
+ * arena's with its mapping and the buffer's over memory of the case's
+ * stack, and so is each block a case frees or resizes. The call then runs
+ * on every kind, so the filter must allow what any of the four makes: the
+ * heap's calls, and mmap and munmap for the pages. */
+typedef struct {
+    lc_arena            arena;
+    lc_allocator_buffer buffer;
+    uint8_t             memory[256];
+    lc_allocator        kinds[4];
+} case_allocators;
+
+static void case_allocators_make(case_allocators *c) {
+    c->arena = lc_arena_create(4096);
+    c->kinds[0] = lc_allocator_heap();
+    c->kinds[1] = lc_allocator_from_arena(&c->arena);
+    c->kinds[2] = lc_allocator_pages();
+    c->kinds[3] = lc_allocator_from_buffer(&c->buffer, c->memory, sizeof c->memory);
+}
+
+static void case_lc_allocator_heap(void) {
+    volatile lc_allocator a;
+    enter();
+    a = lc_allocator_heap();
+    (void)a;
+}
+static void case_lc_allocator_pages(void) {
+    volatile lc_allocator a;
+    enter();
+    a = lc_allocator_pages();
+    (void)a;
+}
+static void case_lc_allocator_from_arena(void) {
+    lc_arena arena = { 0 };
+    volatile lc_allocator a;
+    enter();
+    a = lc_allocator_from_arena(&arena);
+    (void)a;
+}
+static void case_lc_allocator_from_buffer(void) {
+    uint8_t memory[64];
+    lc_allocator_buffer buffer;
+    volatile lc_allocator a;
+    enter();
+    a = lc_allocator_from_buffer(&buffer, memory, sizeof memory);
+    (void)a;
+}
+static void case_lc_allocator_allocate(void) {
+    case_allocators c;
+    case_allocators_make(&c);
+    enter();
+    for (size_t k = 0; k < 4; k++) (void)lc_allocator_allocate(c.kinds[k], 100, 16);
+}
+static void case_lc_allocator_allocate_zeroed(void) {
+    case_allocators c;
+    case_allocators_make(&c);
+    enter();
+    for (size_t k = 0; k < 4; k++) (void)lc_allocator_allocate_zeroed(c.kinds[k], 100, 16);
+}
+static void case_lc_allocator_reallocate(void) {
+    case_allocators c;
+    void *blocks[4];
+    case_allocators_make(&c);
+    for (size_t k = 0; k < 4; k++) blocks[k] = lc_allocator_allocate(c.kinds[k], 100, 16).value;
+    enter();
+    for (size_t k = 0; k < 4; k++)
+        if (blocks[k] != NULL) (void)lc_allocator_reallocate(c.kinds[k], blocks[k], 100, 5000, 16);
+}
+static void case_lc_allocator_free(void) {
+    case_allocators c;
+    void *blocks[4];
+    case_allocators_make(&c);
+    for (size_t k = 0; k < 4; k++) blocks[k] = lc_allocator_allocate(c.kinds[k], 100, 16).value;
+    enter();
+    for (size_t k = 0; k < 4; k++) lc_allocator_free(c.kinds[k], blocks[k], 100);
+}
+
 /* lightc/coroutine.h: only the context functions have cases, so the header
  * is not in covered below either. The switch's case enters a context on a
  * stack mapped before enter(), whose entry switches straight back, through
@@ -1627,6 +1705,10 @@ static const index_case cases[] = {
 
     CASE(lc_heap_collect), CASE(lc_heap_trim),
 
+    CASE(lc_allocator_heap), CASE(lc_allocator_pages), CASE(lc_allocator_from_arena),
+    CASE(lc_allocator_from_buffer), CASE(lc_allocator_allocate), CASE(lc_allocator_allocate_zeroed),
+    CASE(lc_allocator_reallocate), CASE(lc_allocator_free),
+
     CASE(lc_coroutine_stack_map), CASE(lc_coroutine_stack_unmap),
     CASE(lc_coroutine_context_init), CASE(lc_coroutine_switch),
 };
@@ -1652,6 +1734,7 @@ static const char *const covered[] = {
     "lightc/sort.h",
     "lightc/digest.h",
     "lightc/deflate.h",
+    "lightc/allocator.h",
 };
 
 /* --- Running a case --- */
@@ -1831,6 +1914,7 @@ static void test_cpu_h(void)      { check_header("lightc/cpu.h"); }
 static void test_sort_h(void)     { check_header("lightc/sort.h"); }
 static void test_digest_h(void)   { check_header("lightc/digest.h"); }
 static void test_deflate_h(void)  { check_header("lightc/deflate.h"); }
+static void test_allocator_h(void) { check_header("lightc/allocator.h"); }
 /* async.h, which is not in covered, has one case: lc_async_ring_fd's. */
 static void test_async_h(void)    { check_header("lightc/async.h"); }
 /* heap.h, which is not in covered either, has two: lc_heap_collect's and
@@ -1908,6 +1992,7 @@ int main(int argc, char **argv, char **envp) {
     TEST_RUN(test_sort_h);
     TEST_RUN(test_digest_h);
     TEST_RUN(test_deflate_h);
+    TEST_RUN(test_allocator_h);
     TEST_RUN(test_async_h);
     TEST_RUN(test_heap_h);
     TEST_RUN(test_coroutine_h);

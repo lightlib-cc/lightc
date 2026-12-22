@@ -92,7 +92,7 @@ What replaces the libc you know:
 | --- | --- |
 | `printf`, `fprintf`, `puts` | `LC_PRINT_LINE(fd, ...)`, which formats each argument by its type; `lc_print_string`, `lc_print_signed`, `lc_print_unsigned` (`<lightc/print.h>`) |
 | `snprintf` | `LC_FORMAT(buffer, size, ...)`, or `lc_format_start`, `lc_format_add_text` and the other `lc_format_add_*`, then `lc_format_finish` |
-| `malloc`, `calloc`, `realloc`, `free` | `lc_heap_allocate`, `lc_heap_allocate_zeroed`, `lc_heap_reallocate`, `lc_heap_free` (`<lightc/heap.h>`); `lc_heap_allocate_zeroed` takes one size, so check a count times a size for overflow first; arenas: `lc_arena_create` (`<lightc/memory.h>`) |
+| `malloc`, `calloc`, `realloc`, `free` | `lc_heap_allocate`, `lc_heap_allocate_zeroed`, `lc_heap_reallocate`, `lc_heap_free` (`<lightc/heap.h>`); `lc_heap_allocate_zeroed` takes one size, so check a count times a size for overflow first; arenas: `lc_arena_create` (`<lightc/memory.h>`); in a library that keeps memory for its caller, an `lc_allocator` the caller hands it, of the heap, an arena, pages or a buffer, and `lc_allocator_allocate`, `lc_allocator_reallocate` and `lc_allocator_free`, which take an alignment and the block's size (`<lightc/allocator.h>`) |
 | `strlen`, `strcmp`, `strstr` | `lc_string_length`, `lc_string_compare`, `lc_string_equal`, `lc_string_find_substring` (`<lightc/string.h>`), which take lengths |
 | `<ctype.h>`: `isspace`, `isdigit` and the rest | none: write the test; `isspace`'s spaces are `' '` and the bytes from `'\t'` to `'\r'` |
 | `memcpy`, `memset`, `memmove`, `memcmp` | `lc_bytes_copy`, `lc_bytes_fill`, `lc_bytes_move`, `lc_bytes_compare` (`<lightc/string.h>`). No header declares `memcpy` and its kin, so code cannot call them by name; `__builtin_memcpy` works, and the calls the compiler makes itself link to lightc's |
@@ -122,7 +122,7 @@ What replaces the libc you know:
 - **Use `thread_local`, constructors or destructors.** lightc gives a program no static TLS and runs no `.init_array`, and its linker script fails the link with a message that says so. Use `lc_tls_key_create` for per-thread data, and call initialization from `main`.
 - **Define a name of lightc's**: any `lc_` name, `__stack_chk_fail`, or `memcpy` and its kin. lightc defines them.
 - **Start threads any other way than `lc_thread_create`.** The child of a raw `clone` has no lightc thread of its own, and may call only the functions that `reference/index.md` marks clone-safe.
-- **Free memory of one allocator with another**: `lc_file_read_all`'s buffer, for one, is freed with `lc_heap_free`.
+- **Free memory of one allocator with another**: `lc_file_read_all`'s buffer, for one, is freed with `lc_heap_free`, and a block of an `lc_allocator` with `lc_allocator_free`, given the same allocator and the block's size.
 
 ## Seccomp and sandboxes
 

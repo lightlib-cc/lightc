@@ -32,6 +32,12 @@ T fminf
 T frexpf
 A lc_abi_0_2
 T lc_allocate_pages
+T lc_allocator_allocate
+T lc_allocator_allocate_zeroed
+T lc_allocator_free
+T lc_allocator_from_buffer
+T lc_allocator_heap
+T lc_allocator_reallocate
 T lc_arena_allocate_aligned
 T lc_arena_create
 T lc_arena_destroy
@@ -156,6 +162,7 @@ T lc_hashmap_remove
 T lc_hashmap_set
 T lc_heap_allocate
 T lc_heap_allocate_zeroed
+T lc_heap_check_block
 T lc_heap_clone_child
 T lc_heap_collect
 B lc_heap_debug_pages_in_use # only without NDEBUG
